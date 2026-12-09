@@ -1,0 +1,335 @@
+"""Tests of the motor IOC (epics_ioc/motor_ioc.py) against the fake drive (epics_ioc/fake_applied_motion.py).
+
+No hardware. They need the diag_ioc package (bapsf_epics_core) and are skipped without it; the IOC tests also need
+softioc and pyepics. Each IOC test starts `python -m diag_ioc` in a subprocess with a private, loopback-only EPICS
+environment, the fake drive in this process, and reads and writes the PVs over CA.
+
+    python -m unittest tests.test_motor_ioc
+"""
+import math
+import socket
+import sys
+import time
+import tomllib
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+EPICS_IOC = ROOT / "epics_ioc"
+sys.path.insert(0, str(EPICS_IOC))
+
+try:
+    from diag_ioc.host import parse_config
+except ImportError:
+    raise unittest.SkipTest("needs the diag_ioc package (bapsf_epics_core)") from None
+from diag_ioc.testing import IocProcess, epics_client, have, pva_available, read_pv, wait_for  # noqa: E402
+
+from fake_applied_motion import FakeDrive  # noqa: E402
+
+from epics_ioc.motor_ioc import MotorModule, alarm_text, parse_options  # noqa: E402
+
+DEPLOY = EPICS_IOC / "deploy"
+P = "TEST:PROBE:P29:WEST45"
+FAST = 10  # the fake drive runs moves 10x faster than VE, so a 10 cm move takes about 2 s
+
+
+def options(**overrides):
+    values = dict(probe="P29", side="WEST45", address="127.0.0.1", cm_per_turn=0.127, stop_switch_mode=2,
+                  speed_rev_s=4, state_dir="/tmp")
+    values.update(overrides)
+    return values
+
+
+class OptionsTests(unittest.TestCase):
+    def test_the_example_is_a_valid_host_config_with_a_placeholder(self):
+        data = tomllib.loads((DEPLOY / "motor.toml.example").read_text(encoding="utf-8"))
+        config = parse_config(data)
+        self.assertTrue((DEPLOY / config.ioc.acf).is_file())
+        (module,) = config.modules
+        self.assertEqual((module.factory, module.listen, module.timing_log), ("epics_ioc.motor_ioc:MotorModule", None, False))
+        with self.assertRaisesRegex(ValueError, "address: the placeholder '<P29 drive address>'"):
+            MotorModule(module.name, module.options)
+        module.options["address"] = "192.0.2.1"
+        parsed = MotorModule(module.name, module.options).config
+        self.assertEqual((parsed.cm_per_turn, parsed.stop_switch_mode, parsed.speed_rev_s), (0.127, 2, 4.0))
+        self.assertAlmostEqual(parsed.speed_cm_s, 0.508)
+
+    def test_bad_options_are_named(self):
+        for bad, message in [
+            (dict(stop_switch_mode=4), "stop_switch_mode must be 1, 2 or 3"),
+            (dict(speed_rev_s=0), "speed_rev_s must be a positive number"),
+            (dict(side="west45"), "side must be upper-case"),
+            (dict(typo=1), "unknown keys"),
+            (dict(move_time_factor=0.5), "move_time_factor must be at least 1"),
+        ]:
+            with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, message):
+                parse_options(options(**bad))
+        with self.assertRaisesRegex(ValueError, r"missing keys \['cm_per_turn'\]"):
+            parse_options({k: v for k, v in options().items() if k != "cm_per_turn"})
+
+    def test_alarm_text(self):
+        self.assertEqual(alarm_text(0), "")
+        self.assertEqual(alarm_text(0x0004), "CW limit")
+        self.assertEqual(alarm_text(0x1002), "CCW limit, no move")
+
+
+@unittest.skipUnless(have("softioc", "epics"), "needs softioc and pyepics")
+class IocTests(unittest.TestCase):
+    """One fake drive and one IOC per test."""
+
+    drive_kwargs = dict(speed_scale=FAST, cw_limit_cm=30, ccw_limit_cm=-40)
+    extra_options = ""
+    writers = None  # HAG hosts in the test ACF; None: this host
+
+    def setUp(self):
+        self.epics = epics_client()
+        self.drive = FakeDrive(**self.drive_kwargs).start()
+        self.addCleanup(self.drive.close)
+        self.state = self.enterContext(_TempDir())
+        self.ioc = IocProcess(self.config_text(), f"{P}:RBV", python_path=[ROOT])
+        writers = self.writers if self.writers is not None else [socket.gethostname(), "localhost"]
+        (self.ioc.dir / "motor.acf").write_text(_acf(writers), encoding="utf-8")
+        self.enterContext(self.ioc)
+        self.wait_value("CONNECTED", 1)
+
+    def config_text(self):
+        return f"""
+[ioc]
+name = "{P}:IOC"
+acf = "motor.acf"
+
+[[module]]
+name = "motor"
+factory = "epics_ioc.motor_ioc:MotorModule"
+prefix = "{P}"
+stale_seconds = 3
+timing_log = false
+
+[module.options]
+probe = "P29"
+side = "WEST45"
+address = "127.0.0.1"
+port = {self.drive.port}
+cm_per_turn = 0.127
+stop_switch_mode = 2
+speed_rev_s = 4
+state_dir = "{self.state}"
+timeout_s = 1.0
+{self.extra_options}
+"""
+
+    # -- helpers ------------------------------------------------------------------------------------------------------
+    def get(self, name, as_string=False):
+        return read_pv(f"{P}:{name}", as_string=as_string, ioc=self.ioc)["value"]
+
+    def put(self, name, value):
+        """True if the IOC took the write."""
+        pv = self.epics.get_pv(f"{P}:{name}", connect=True, timeout=5)
+        return pv.put(value, wait=True, timeout=5) == 1
+
+    def wait_value(self, name, expected, timeout=15, tol=None):
+        def check():
+            value = self.get(name)
+            return abs(value - expected) <= tol if tol is not None else value == expected
+        try:
+            wait_for(check, timeout, f"{name} = {expected}")
+        except AssertionError as e:
+            raise AssertionError(f"{e}; last {name} = {self.get(name)}\n{self.ioc.log()}") from None
+
+    def move(self, cm):
+        """Write VAL and wait until the drive got the feed (FP), so a DMOV read after it is this move's."""
+        feeds = len(self.sent("FP"))
+        self.assertTrue(self.put("VAL", cm))
+        try:
+            wait_for(lambda: len(self.sent("FP")) > feeds, 5, f"the move to {cm}")
+        except AssertionError as e:
+            raise AssertionError(f"{e}; ERROR {self.get('ERROR', as_string=True)!r}\n{self.ioc.log()}") from None
+
+    def refused(self, name, value, text):
+        """Write `name` and check the IOC refused it: ERROR says why. (A refused CA put still completes.)"""
+        self.put(name, value)
+        self.wait_value_text("ERROR", text)
+
+    def wait_value_text(self, name, text, timeout=5):
+        try:
+            wait_for(lambda: text in self.get(name, as_string=True), timeout, f"{text!r} in {name}")
+        except AssertionError as e:
+            raise AssertionError(f"{e}; {name} = {self.get(name, as_string=True)!r}") from None
+
+    def sent(self, *names):
+        return [c for c in self.drive.commands if c[:2] in names]
+
+    # -- tests --------------------------------------------------------------------------------------------------------
+    def test_start_reads_only_and_sets_the_drive_up_like_motor_control(self):
+        self.assertEqual(self.get("DMOV"), 1)
+        self.assertEqual(self.get("RBV"), 0)
+        self.assertEqual(self.get("PROBE", as_string=True), "P29")
+        self.assertEqual(self.get("SIDE", as_string=True), "WEST45")
+        self.assertEqual(self.get("STOP_SWITCH_MODE"), 2)
+        self.assertEqual(self.drive.stop_switch_mode, "2")  # DL2, sent by Motor_Control's start-up
+        self.assertEqual(self.drive.velocity, 4.0)
+        self.assertFalse(self.drive.enabled)
+        self.assertEqual(self.sent("ME", "FP", "DI", "EP0", "SP0"), [])  # no enable, move or zeroing at start
+
+    def test_a_move_arrives_then_the_motor_is_disabled(self):
+        self.drive.place(1.0)
+        self.move(6.0)
+        self.wait_value("DMOV", 0, timeout=5)
+        self.assertEqual(self.get("TARGET"), 6.0)
+        self.wait_value("DMOV", 1)
+        self.assertAlmostEqual(self.get("RBV"), 6.0, places=3)
+        self.assertTrue(math.isnan(self.get("TARGET")))
+        self.assertFalse(self.drive.enabled)
+        self.assertEqual(self.sent("ME", "FP", "MD"), ["ME", "FP", "MD"])
+        self.assertEqual(self.get("ERROR", as_string=True), "")
+
+    def test_stop_from_any_client_stops_the_move(self):
+        self.move(25.0)
+        self.wait_value("MOVN", 1, timeout=5)
+        time.sleep(0.5)
+        self.assertTrue(self.put("STOP", 1))
+        self.wait_value("DMOV", 1, timeout=5)
+        stopped_at = self.get("RBV")
+        self.assertLess(stopped_at, 20)
+        time.sleep(0.5)
+        self.assertEqual(self.get("RBV"), stopped_at)
+        self.assertFalse(self.drive.moving)
+        self.assertIn("ST", self.sent("ST"))
+
+    def test_a_new_destination_while_moving_stops_then_moves_there(self):
+        self.move(25.0)
+        self.wait_value("MOVN", 1, timeout=5)
+        time.sleep(0.3)
+        self.move(-2.0)
+        self.wait_value("TARGET", -2.0, timeout=5)
+        self.wait_value("DMOV", 1)
+        self.assertAlmostEqual(self.get("RBV"), -2.0, places=3)
+        feeds = [c for c in self.drive.commands if c[:2] in ("FP", "ST")]
+        self.assertEqual(feeds, ["FP", "ST", "FP"])
+
+    def test_set_zero_at_rest_and_refused_while_moving(self):
+        self.drive.place(3.0)
+        self.wait_value("RBV", 3.0, tol=1e-3)
+        self.assertTrue(self.put("SET_ZERO", 1))
+        self.wait_value("RBV", 0)
+        self.assertAlmostEqual(self.get("ZERO_FROM"), 3.0, places=3)
+        self.assertGreater(self.get("ZERO_TIME"), 0)
+        self.assertEqual(self.get("DRIVE_RBV"), 0)
+
+        self.move(10.0)
+        self.wait_value("MOVN", 1, timeout=5)
+        self.refused("SET_ZERO", 1, "SET_ZERO: refused")
+        self.wait_value("DMOV", 1)
+        self.assertAlmostEqual(self.get("RBV"), 10.0, places=3)  # not zeroed on the way
+
+    def test_a_limit_switch_stops_the_move_and_clear_alarm_lets_it_back(self):
+        self.drive.place(28.0)
+        self.move(35.0)
+        self.wait_value("LIM_CW", 1)
+        self.wait_value("DMOV", 1)
+        self.assertAlmostEqual(self.get("RBV"), 30.0, places=2)
+        self.assertEqual(self.get("ALARM", as_string=True), "CW limit")
+        self.assertIn("CW limit", self.get("ERROR", as_string=True))
+        self.assertTrue(self.put("CLEAR_ALARM", 1))
+        self.wait_value("ALARM_CODE", 0)
+        self.move(25.0)
+        self.wait_value("DMOV", 1)
+        self.assertAlmostEqual(self.get("RBV"), 25.0, places=3)
+
+    def test_a_lost_drive_refuses_moves_and_nothing_is_resent_after_it_returns(self):
+        self.move(25.0)
+        self.wait_value("MOVN", 1, timeout=5)
+        self.drive.offline()
+        self.wait_value("CONNECTED", 0)
+        self.wait_value_text("ERROR", "not resent")
+        self.refused("VAL", 1.0, "VAL: refused, the drive is not connected")
+        feeds = len(self.sent("FP"))
+        self.drive.online()
+        self.wait_value("CONNECTED", 1, timeout=20)
+        self.assertEqual(self.get("RECONNECTS"), 1)
+        time.sleep(1)
+        self.assertEqual(len(self.sent("FP")), feeds)
+
+    def test_a_drive_that_stops_answering_is_not_connected(self):
+        self.drive.stall = True  # accepts connections, never replies
+        self.wait_value("CONNECTED", 0)
+        self.refused("VAL", 1.0, "VAL: refused, the drive is not connected")
+        self.drive.stall = False
+        self.wait_value("CONNECTED", 1, timeout=20)
+        self.assertEqual(self.sent("FP"), [])
+
+    def test_encoder_and_drive_disagree_no_new_moves(self):
+        self.drive.mismatch_steps = 2000  # 0.0127 cm
+        self.wait_value("POS_MISMATCH", 1)
+        self.refused("VAL", 1.0, "POS_MISMATCH")
+        time.sleep(0.5)
+        self.assertEqual(self.sent("FP"), [])
+
+    def test_only_command_records_are_writable(self):
+        for name in ("VAL", "STOP", "SET_ZERO", "CLEAR_ALARM"):
+            self.assertTrue(self.epics.get_pv(f"{P}:{name}", connect=True, timeout=5).write_access, name)
+        for name in ("RBV", "DMOV", "TARGET", "CONNECTED", "ERROR", "SPEED"):
+            self.assertFalse(self.epics.get_pv(f"{P}:{name}", connect=True, timeout=5).write_access, name)
+
+    @unittest.skipUnless(pva_available(), "needs p4p and kernel IPv6")
+    def test_pva_reads_and_moves(self):
+        from p4p.client.thread import Context
+        with Context("pva") as ctx:
+            self.assertEqual(ctx.get(f"{P}:DMOV"), 1)
+            ctx.put(f"{P}:VAL", 2.0, wait=True)
+        wait_for(lambda: self.sent("FP"), 5, "the move")
+        self.wait_value("DMOV", 1)
+        self.assertAlmostEqual(self.get("RBV"), 2.0, places=3)
+
+
+class WatchdogTests(IocTests):
+    """A move far slower than the configured speed is stopped by the watchdog."""
+    drive_kwargs = dict(speed_scale=0.1)
+    extra_options = "move_time_factor = 1.0\nmove_margin_s = 1.0"
+
+    def test_a_slow_move_is_stopped(self):
+        self.move(1.0)  # expected 1 / 0.508 + 1 = 3 s; the fake takes 20 s
+        self.wait_value("DMOV", 1, timeout=10)
+        self.assertLess(self.get("RBV"), 0.5)
+        self.wait_value_text("ERROR", "timed out")
+        self.assertFalse(self.drive.moving)
+
+
+for _name in [n for n in vars(IocTests) if n.startswith("test_")]:
+    setattr(WatchdogTests, _name, None)  # run only its own test
+
+
+class AccessTests(IocTests):
+    """A host not listed in the ACF cannot write, not even the commands."""
+    writers = ["some-other-host"]
+
+    def test_an_unlisted_host_cannot_move(self):
+        for name in ("VAL", "STOP", "SET_ZERO", "CLEAR_ALARM"):
+            self.assertFalse(self.epics.get_pv(f"{P}:{name}", connect=True, timeout=5).write_access, name)
+
+
+for _name in [n for n in vars(IocTests) if n.startswith("test_")]:
+    setattr(AccessTests, _name, None)
+
+
+def _acf(hosts):
+    listed = ",\n".join(f'\t"{h}"' for h in hosts)
+    text = (DEPLOY / "motor.acf").read_text(encoding="utf-8")
+    start = text.index("HAG(MOTOR_WRITERS) {")
+    end = text.index("}", start)
+    return text[:start] + "HAG(MOTOR_WRITERS) {\n" + listed + "\n" + text[end:]
+
+
+class _TempDir:
+    def __enter__(self):
+        import tempfile
+        self._dir = tempfile.TemporaryDirectory()
+        return self._dir.name
+
+    def __exit__(self, *exc):
+        self._dir.cleanup()
+
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -279,6 +279,9 @@ tests.
 5. Keep `LAPD_DAQ` focused on experiment orchestration, shot sequencing, and
    HDF5 data products.
 
+The first device behind an IOC is one 45-degree probe drive (P29): see
+[epics_ioc/README.md](epics_ioc/README.md).
+
   Future EPICS-related PV fields may be added to the INI config during migration,
 but EPICS-native `.db`, `.dbd`, `.template`, `.substitutions`, and `st.cmd`
 files should eventually own hardware control configuration.

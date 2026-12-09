@@ -1,0 +1,22 @@
+# Motor IOC access security, installed through the config's [ioc] acf (epics_ioc/README.md, Access).
+# Every record is readable by every client. Only the records in ASG MOTOR (VAL, STOP, SET_ZERO, CLEAR_ALARM) can be
+# written, and only from the hosts in HAG MOTOR_WRITERS; every other record is writable by no one.
+#
+# List the machines whose programs may move the probe: the IOC machine itself (its motor page writes from there) and,
+# if wanted, the machine that runs the acquisition scripts. A host is matched by the name its client reports
+# (CA) or by its address; this guards against mistakes, not against someone who means harm.
+HAG(MOTOR_WRITERS) {
+	"localhost",
+	"motor-ioc"
+}
+
+ASG(DEFAULT) {
+	RULE(1, READ)
+}
+
+ASG(MOTOR) {
+	RULE(1, READ)
+	RULE(1, WRITE) {
+		HAG(MOTOR_WRITERS)
+	}
+}
