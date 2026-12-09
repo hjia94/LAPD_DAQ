@@ -171,6 +171,13 @@ timeout_s = 1.0
         self.assertFalse(self.drive.enabled)
         self.assertEqual(self.sent("ME", "FP", "DI", "EP0", "SP0"), [])  # no enable, move or zeroing at start
 
+    def test_one_connection_stays_open(self):
+        self.drive.place(1.0)
+        self.move(2.0)
+        self.wait_value("DMOV", 1)
+        self.assertGreater(len(self.sent("RS")), 5)
+        self.assertEqual(self.drive.connections, 1)
+
     def test_a_move_arrives_then_the_motor_is_disabled(self):
         self.drive.place(1.0)
         self.move(6.0)

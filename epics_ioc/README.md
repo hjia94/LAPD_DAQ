@@ -8,7 +8,7 @@ PVA). It is the same host the interferometer and pressure IOCs use. This folder 
 
 | File | What |
 | --- | --- |
-| `motor_ioc.py` | One 1D probe drive (Applied Motion stepper), driven by `motion/Motor_Control_1D.py` unchanged |
+| `motor_ioc.py` | One 1D probe drive (Applied Motion stepper), driven by `motion/Motor_Control_1D.py` in its `keep_open` mode |
 | `fake_applied_motion.py` | A fake drive on a TCP port, for tests and for trying the IOC without hardware |
 | `deploy/motor.toml.example` | IOC config, with the P29 (WEST45) drive filled in except its address |
 | `deploy/motor.acf` | Access security: what may be written, and from which hosts |
@@ -78,6 +78,9 @@ A refused write still completes over CA. `ERROR` says why it was refused, and th
 
 ## How it behaves
 
+- The IOC is the drive's only client. It holds one TCP connection to the drive (`Motor_Control(keep_open=True)`), and
+  every program that wants the motor connects to the IOC over EPICS instead. While the IOC runs, don't run a script
+  that talks to the drive directly: its commands would mix with the IOC's.
 - One worker thread makes every call to the drive. It reads status, position and alarm every `poll_s` (0.2 s).
 - A move enables the motor, sends the destination, waits until it stands, then disables it again, as the old
   45-degree code did (`disable_after_move`).
@@ -92,17 +95,25 @@ A refused write still completes over CA. `ERROR` says why it was refused, and th
   clear when the alarm is not a limit switch. The IOC then sets the speed (VE).
 - At IOC exit a move under way is stopped.
 
-### Known limits of reusing Motor_Control as it is
+### The drive connection
 
-- It opens a new connection for every command, and retries a refused or timed-out connect without end. Before every
-  reconnect the IOC tries one TCP connect of its own, so a drive that is off or unplugged doesn't send the worker into
-  that loop.
-- It sets no socket timeout. The IOC sets the process default (`timeout_s`), so a reply that never comes raises.
-- If a call still hangs, after 3 x `timeout_s` `CONNECTED` goes to 0 and new commands are refused. The worker can't be
-  interrupted, so a STOP waits for that call to end.
+`Motor_Control`'s default opens a new connection for every command, and retries a refused or timed-out connect without
+end. Fine for a script, not for a program that polls all day (about 15 connections a second). Its `keep_open=True`
+mode, used only by this IOC, keeps one connection open:
+
+- every connect and every reply is bounded by `timeout_s`;
+- any failure closes the connection and raises; there is no retry inside the driver. The IOC then reports
+  `CONNECTED` 0 and reconnects every 1, 2, 5, then 10 s;
+- every reply is read, also for commands sent with `receive=False`, so replies never get out of step.
+
+Every other script keeps the default and works as before.
+
+If a call still hangs, after 3 x `timeout_s` `CONNECTED` goes to 0 and new commands are refused. A STOP waits for that
+call to end.
 
 ## Tests
 
-`python -m unittest tests.test_motor_ioc` runs the IOC against the fake drive (docs/tests.md). Try it by hand the same
+`python -m unittest tests.test_motor_ioc` runs the IOC against the fake drive, and
+`tests.test_motor_control_keep_open` the driver's two connection modes (docs/tests.md). Try it by hand the same
 way: start `FakeDrive(port=7776, cw_limit_cm=30, ccw_limit_cm=-40).start()` in a Python shell, and point the config
 at `127.0.0.1`.

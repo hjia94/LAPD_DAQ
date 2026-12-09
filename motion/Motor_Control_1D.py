@@ -36,8 +36,17 @@ class Motor_Control:
     MOTOR_SERVER_PORT = 7776
     BUF_SIZE = 1024
 
-    def __init__(self, server_ip_addr = None, cm_per_turn = 0.254, stop_switch_mode=3, msipa_cache_fn = None, verbose = False, name='not named'):
+    def __init__(self, server_ip_addr = None, cm_per_turn = 0.254, stop_switch_mode=3, msipa_cache_fn = None, verbose = False, name='not named',
+                 keep_open = False, timeout_s = 2.0):
+        """keep_open=False (the default): a new connection for every command, as always.
+        keep_open=True: one connection kept open for every command, each connect and reply bounded by timeout_s; a
+        failure raises (OSError, TimeoutError included) after closing it, and the next command opens a new one. For a
+        program that talks to the drive all the time and is the only one that does (the EPICS motor IOC)."""
 
+        self.keep_open = keep_open
+        self.timeout_s = timeout_s
+        self._sock = None  # the kept-open connection
+        self._rx = b''  # reply bytes received after the last complete reply
         self.cm_per_turn = cm_per_turn
         self.stop_switch_mode = str(stop_switch_mode)
         self.verbose = verbose
@@ -132,10 +141,23 @@ class Motor_Control:
         return self
 
     def __exit__(self, exc_type, exc_value, traceback):
-        """ no special processing after __init__() """
+        """ close the kept-open connection, if any """
+        self.close()
 
     def __del__(self):
-        """ no special processing after __init__() """
+        """ close the kept-open connection, if any """
+        if getattr(self, '_sock', None) is not None:
+            self.close()
+
+    def close(self):
+        """Close the kept-open connection (keep_open=True); the next command opens a new one. Safe to call any time."""
+        sock, self._sock = getattr(self, '_sock', None), None
+        self._rx = b''
+        if sock is not None:
+            try:
+                sock.close()
+            except OSError:
+                pass
 
 ########################################################################################################
 ########################################################################################################
@@ -144,7 +166,11 @@ class Motor_Control:
         """Open a socket, send a command to the motor server, return its reply.
 
         Note: timeout is currently ignored (needs MS-specific iocontrol).
+        With keep_open=True the command goes on the kept-open connection instead (_send_kept_open).
         """
+        if self.keep_open:
+            return self._send_kept_open(text, receive)
+
         RETRIES = 30
         retry_count = 0
         while retry_count < RETRIES:  # Retries added 17-07-11
@@ -190,6 +216,32 @@ class Motor_Control:
             return return_text
 
         s.close()
+
+    def _send_kept_open(self, text, receive=True):
+        """One command on the kept-open connection; its reply, framed as send_text returns it ('\\x00\\x07RS=R\\r').
+
+        Every reply is read, even with receive=False, so the next command never gets this one's reply. Any failure
+        closes the connection and raises; there is no retry here, the caller decides.
+        """
+        frame = b'\x00\x07' + text.encode('ascii') + b'\r'
+        try:
+            if self._sock is None:
+                self._sock = socket.create_connection((self.server_ip_addr, self.MOTOR_SERVER_PORT), timeout=self.timeout_s)
+                self._rx = b''
+            self._sock.sendall(frame)
+            if text == 'RE':  # the drive restarts: no reply, and the connection goes with it
+                self.close()
+                return None
+            while b'\r' not in self._rx:
+                data = self._sock.recv(self.BUF_SIZE)
+                if not data:
+                    raise ConnectionError('the drive closed the connection')
+                self._rx += data
+            reply, self._rx = self._rx.split(b'\r', 1)
+        except OSError:
+            self.close()
+            raise
+        return (reply + b'\r').decode('ASCII') if receive else None
 
 
 ########################################################################################################

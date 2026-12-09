@@ -1,8 +1,8 @@
 """A fake Applied Motion stepper drive on a TCP port, for testing the motor IOC without hardware.
 
 It answers the eSCL commands motion/Motor_Control_1D.py sends, framed the way that driver frames them:
-b"\\x00\\x07" + command + b"\\r" in, the same header + reply + b"\\r" out. One command per connection is fine (the
-driver opens a new connection for every command), and so are several on one connection.
+b"\\x00\\x07" + command + b"\\r" in, the same header + reply + b"\\r" out. One command per connection (the driver's
+default) and a connection kept open for every command (its keep_open mode) both work; `connections` counts them.
 
 Motion is simulated in time: a feed (FP) moves the position at VE rev/s until it reaches the target, a limit
 switch, or a stop (ST). A limit switch stops the move and raises the alarm bit the drive reports for it
@@ -11,8 +11,9 @@ switch, or a stop (ST). A limit switch stops the move and raises the alarm bit t
     with FakeDrive(cw_limit_cm=10, ccw_limit_cm=-40) as drive:
         Motor_Control(server_ip_addr="127.0.0.1", ...)  # with MOTOR_SERVER_PORT = drive.port
 
-Test hooks: drive.offline() refuses connections (a drive that is off or unplugged), drive.online() takes them
-again, drive.stall = True accepts but never answers, drive.mismatch_steps puts the encoder off the drive's count.
+Test hooks: drive.offline() drops every connection and refuses new ones (a drive that is off or unplugged),
+drive.online() takes them again, drive.stall = True accepts but never answers, drive.mismatch_steps puts the
+encoder off the drive's count.
 """
 import socket
 import threading
@@ -35,6 +36,8 @@ class FakeDrive:
         self.stall = False
         self.mismatch_steps = 0
         self.commands = []  # every command received, in order
+        self.connections = 0  # connections accepted
+        self._open = set()  # connections being served
         self.enabled = False
         self.velocity = 10.0  # VE, rev/s; a power-cycled drive's default
         self.alarm = 0
@@ -104,6 +107,11 @@ class FakeDrive:
         if self._server is not None:
             self._server.close()
             self._server = None
+        for conn in list(self._open):
+            try:
+                conn.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
         if self._thread is not None:
             self._thread.join(5)
             self._thread = None
@@ -117,33 +125,41 @@ class FakeDrive:
                 continue
             except OSError:
                 return
+            self.connections += 1
+            self._open.add(conn)
             threading.Thread(target=self._handle, args=(conn,), daemon=True).start()
 
     def _handle(self, conn):
-        with conn:
-            conn.settimeout(5)
-            buffer = b""
-            while not self._closing:
+        try:
+            self._serve_connection(conn)
+        finally:
+            self._open.discard(conn)
+            conn.close()
+
+    def _serve_connection(self, conn):
+        conn.settimeout(60)
+        buffer = b""
+        while not self._closing:
+            try:
+                data = conn.recv(1024)
+            except OSError:
+                return
+            if not data:
+                return
+            buffer += data
+            while b"\r" in buffer:
+                frame, buffer = buffer.split(b"\r", 1)
+                if frame.startswith(HEADER):
+                    frame = frame[len(HEADER):]
+                command = frame.decode("ascii", "replace")
+                if self.stall:
+                    time.sleep(30)
+                    return
+                reply = self.execute(command)
                 try:
-                    data = conn.recv(1024)
+                    conn.sendall(HEADER + reply.encode("ascii") + b"\r")
                 except OSError:
                     return
-                if not data:
-                    return
-                buffer += data
-                while b"\r" in buffer:
-                    frame, buffer = buffer.split(b"\r", 1)
-                    if frame.startswith(HEADER):
-                        frame = frame[len(HEADER):]
-                    command = frame.decode("ascii", "replace")
-                    if self.stall:
-                        time.sleep(30)
-                        return
-                    reply = self.execute(command)
-                    try:
-                        conn.sendall(HEADER + reply.encode("ascii") + b"\r")
-                    except OSError:
-                        return
 
     # -- the drive ----------------------------------------------------------------------------------------------------
     def _now_position(self):

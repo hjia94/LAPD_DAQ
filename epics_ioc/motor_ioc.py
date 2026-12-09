@@ -1,10 +1,11 @@
 """diag_ioc module that hosts one 1D probe drive (an Applied Motion stepper) and serves it over EPICS (CA + PVA).
 
-The drive is driven with motion/Motor_Control_1D.py unchanged: positions in cm, no coordinate conversion (a 45-degree
+The drive is driven with motion/Motor_Control_1D.py in its keep_open mode (one connection, kept open, bounded by
+timeout_s; the IOC is the only program that talks to the drive): positions in cm, no coordinate conversion (a 45-degree
 probe moves along its shaft only). Config: factory = "epics_ioc.motor_ioc:MotorModule" with no `listen`, the
 LAPD_DAQ checkout on PYTHONPATH; epics_ioc/deploy/motor.toml.example lists the options, epics_ioc/README.md the PVs.
 
-One worker thread owns the drive and makes every call to it, one at a time:
+One worker thread owns the drive and its connection and makes every call to it, one at a time:
 - it polls status, position and alarm every poll_s and publishes them through the host's pipeline;
 - STOP, a new destination, Set zero and Clear alarm are put in a slot by the record callbacks and picked up at once;
   STOP goes first;
@@ -24,7 +25,6 @@ Imports neither softioc (the host passes `builder`) nor any EPICS library.
 import logging
 import math
 import re
-import socket
 import threading
 import time
 from dataclasses import MISSING, dataclass
@@ -72,7 +72,7 @@ class Options:
     state_dir: str  # Motor_Control's address cache file goes here
     port: int = DEFAULT_PORT
     poll_s: float = 0.2
-    timeout_s: float = 2.0  # every socket the drive's calls open: connect and each reply
+    timeout_s: float = 2.0  # the connect and each reply
     move_time_factor: float = 1.5
     move_margin_s: float = 5.0
     mismatch_cm: float = 0.01  # encoder vs drive count, at rest, above this: POS_MISMATCH and no new moves
@@ -320,9 +320,6 @@ class MotorModule(DiagnosticModule):
 
     def start(self, host):
         self._submit = host.pipeline.submit
-        # Motor_Control sets no timeout on its sockets. The process default bounds every connect and every reply, so a
-        # drive that stops answering raises instead of hanging the worker. Only this IOC process is affected.
-        socket.setdefaulttimeout(self.config.timeout_s)
         Path(self.config.state_dir).mkdir(parents=True, exist_ok=True)
         self._rec["connected"].set(0)
         self._rec["zero_time"].set(0)
@@ -345,6 +342,8 @@ class MotorModule(DiagnosticModule):
                 log.info("motor %s: stopped at IOC exit", self.config.probe)
             except Exception as e:
                 log.warning("motor %s: STOP at IOC exit failed (%s: %s)", self.config.probe, type(e).__name__, e)
+        if drive is not None:
+            drive.close()
 
     def _watch(self):
         """A drive call that never returns: report the drive as not answering, so new commands are refused."""
@@ -392,26 +391,20 @@ class MotorModule(DiagnosticModule):
 
     def _connect(self):
         c = self.config
-        # Motor_Control retries a refused or timed-out connect without end. A quick probe first keeps the worker out of
-        # that loop when the drive is off or unplugged.
-        try:
-            with socket.create_connection((c.address, c.port), timeout=c.timeout_s):
-                pass
-        except OSError as e:
-            self._outage.failed(e, "retrying")
-            if self._connects == 0:  # after a connection was lost, ERROR keeps what that loss ended
-                self._error(f"no connection to the drive: {e}")
-            return False
+        drive = None
         try:
             cache = str(Path(c.state_dir) / f"{c.probe}_{c.side}_address.tmp")
+            # keep_open: one connection for every command, and a refused or silent drive raises instead of retrying.
             drive = self._call(lambda: self._drive_class(server_ip_addr=c.address, cm_per_turn=c.cm_per_turn,
                                                          stop_switch_mode=c.stop_switch_mode, msipa_cache_fn=cache,
-                                                         name=c.probe))
+                                                         name=c.probe, keep_open=True, timeout_s=c.timeout_s))
             self._call(setattr, drive, "motor_speed", c.speed_rev_s)
         except Exception as e:
+            if drive is not None:
+                drive.close()
             self._outage.failed(e, "retrying", exc_info=not isinstance(e, (OSError, ValueError)))
-            if self._connects == 0:
-                self._error(f"drive start-up failed: {type(e).__name__}: {e}")
+            if self._connects == 0:  # after a connection was lost, ERROR keeps what that loss ended
+                self._error(f"no connection to the drive: {type(e).__name__}: {e}")
             return False
         self._drive = drive
         self._connected = True
@@ -435,6 +428,8 @@ class MotorModule(DiagnosticModule):
         if move is not None:
             text = f"connection lost during the move to {move.target_cm:g} cm; it is not resent ({text})"
         self._error(text)
+        if self._drive is not None:
+            self._drive.close()
         self._drive = None
         self._connected = False
         self._moving = False
