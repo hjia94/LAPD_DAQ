@@ -59,7 +59,7 @@ class OptionsTests(unittest.TestCase):
             (dict(speed_rev_s=0), "speed_rev_s must be a positive number"),
             (dict(side="west45"), "side must be upper-case"),
             (dict(typo=1), "unknown keys"),
-            (dict(move_time_factor=0.5), "move_time_factor must be at least 1"),
+            (dict(stall_s=0), "stall_s must be a positive number"),
             (dict(speed_rev_s=10), "speed_rev_s must differ from power_on_speed_rev_s"),
         ]:
             with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, message):
@@ -299,12 +299,11 @@ timeout_s = 1.0
         self.wait_value("DMOV", 1)
         self.assertAlmostEqual(self.get("RBV"), 1.0, places=3)
 
-    def test_encoder_and_drive_disagree_no_new_moves(self):
-        self.drive.mismatch_steps = 2000  # 0.0127 cm
+    def test_encoder_and_drive_disagree_is_a_warning(self):
+        self.drive.mismatch_steps = 2000  # 0.1 rev
         self.wait_value("POS_MISMATCH", 1)
-        self.refused("VAL", 1.0, "POS_MISMATCH")
-        time.sleep(0.5)
-        self.assertEqual(self.sent("FP"), [])
+        self.move(1.0)  # warned about, not refused (as acquisition/motor_recovery.py)
+        self.wait_value("DMOV", 1)
 
     def test_only_command_records_are_writable(self):
         for name in ("VAL", "STOP", "SET_ZERO", "CLEAR_ALARM"):
@@ -324,16 +323,20 @@ timeout_s = 1.0
 
 
 class WatchdogTests(IocTests):
-    """A move far slower than the configured speed is stopped by the watchdog."""
-    drive_kwargs = dict(speed_scale=0.1, velocity=4.0)
-    extra_options = "move_time_factor = 1.0\nmove_margin_s = 1.0"
+    """A move whose encoder stops making progress is stopped by the watchdog; a slow one that keeps going is not."""
+    drive_kwargs = dict(speed_scale=0.1, velocity=4.0)  # 10x slower than VE: 1 cm takes about 20 s
+    extra_options = "stall_s = 2.0"
 
-    def test_a_slow_move_is_stopped(self):
-        self.move(1.0)  # expected 1 / 0.508 + 1 = 3 s; the fake takes 20 s
+    def test_a_slow_move_that_keeps_going_is_left_alone_and_a_stuck_one_is_stopped(self):
+        self.move(1.0)
+        time.sleep(4)  # longer than stall_s: still progressing, so not stopped
+        self.assertEqual(self.get("DMOV"), 0)
+        self.assertEqual(self.sent("ST"), [])
+        self.drive.jam = True
         self.wait_value("DMOV", 1, timeout=10)
-        self.assertLess(self.get("RBV"), 0.5)
-        self.wait_value_text("ERROR", "passed its time limit")
-        self.assertFalse(self.drive.moving)
+        self.wait_value_text("ERROR", "made no progress for 2 s")
+        self.assertEqual(len(self.sent("ST")), 1)
+        self.assertFalse(self.drive.enabled)
 
 
 for _name in [n for n in vars(IocTests) if n.startswith("test_")]:

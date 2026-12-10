@@ -179,8 +179,8 @@ test needs p4p and kernel IPv6. Each IOC test starts `python -m diag_ioc` in a
 subprocess on a private loopback EPICS environment. Covers: one drive connection for the whole run, start-up reads only,
 a move arrives and disables the motor, STOP, a new destination while moving,
 Set zero (and its refusal while moving), a limit switch and Clear alarm, a power-cycled drive
-(position lost until Set zero, also at start), a lost and a silent drive (moves refused, the move followed again, nothing resent), a STOP sent while the drive is unreachable (pending, sent first), encoder/drive mismatch, the
-move watchdog, and which records the access file lets a host write.
+(position lost until Set zero, also at start), a lost and a silent drive (moves refused, the move followed again, nothing resent), a STOP sent while the drive is unreachable (pending, sent first), encoder/drive mismatch (a warning), the
+progress watchdog (a slow move left alone, a stuck one stopped), and which records the access file lets a host write.
 
 ### `test_motor_web.py`
 

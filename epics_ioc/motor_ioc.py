@@ -15,8 +15,12 @@ One worker thread owns the drive and its connection and makes every call to it, 
   stands, compare the position with the destination, send it again up to reissue_max times if it stood short for no
   reason, then disable (disable_after_move);
 - a new destination while the probe moves: STOP, wait until it stands, then move to the new destination;
-- a lost connection keeps the move: it is followed again after the reconnect (never sent again), and its watchdog
-  (distance / speed x move_time_factor + move_margin_s) still runs: past it, a STOP is pending;
+- a lost connection keeps the move: it is followed again after the reconnect (never sent again);
+- the move watchdog is acquisition/motor_recovery.py's progress rule, not a time estimate: a move whose encoder makes
+  no progress for stall_s is stopped, and any move is stopped at max_move_s (Motor_Control.py's 5 min); without a
+  connection only max_move_s runs, and past it a STOP is pending;
+- the motor counts as standing once RS shows no motion for SETTLE_S (0.2 s, as Motor_Control.py waits);
+- encoder vs drive count is checked at rest and only warned about (POS_MISMATCH, MINOR), as motor_recovery.py does;
 - after a connect the drive is set up only once the motor stands: the first time in this IOC, and after a power cycle,
   Motor_Control's configure() (equal resolutions, DL) without its alarm clear; otherwise reads only. VE is written
   when it is not the configured speed. Nothing at connect clears an alarm: that is Clear alarm's job.
@@ -59,8 +63,10 @@ ALARM_BITS = {
     0x1000: "no move", 0x2000: "current foldback", 0x4000: "blank Q segment", 0x8000: "no move",
 }
 ALARM_CCW_LIMIT, ALARM_CW_LIMIT = 0x0002, 0x0004
-MOVING_LETTERS = set("FMHJS")
-ARRIVED_CM = 0.005  # the old 45-degree code's check, round(position, 2) == destination  # RS: moving, motion in progress, homing, jogging, stopping
+MOVING_LETTERS = set("FMHJS")  # RS: moving, motion in progress, homing, jogging, stopping
+ARRIVED_CM = 0.005  # the old 45-degree code's check, round(position, 2) == destination
+SETTLE_S = 0.2  # the motor stands once RS shows no motion this long (Motor_Control.py's wait)
+PROGRESS_CM = 0.001  # encoder change that counts as progress for the stall watchdog
 _NAME = re.compile(r"[A-Z0-9]+")
 
 
@@ -79,9 +85,9 @@ class Options:
     port: int = DEFAULT_PORT
     poll_s: float = 0.2
     timeout_s: float = 2.0  # the connect and each reply
-    move_time_factor: float = 1.5
-    move_margin_s: float = 5.0
-    mismatch_cm: float = 0.01  # encoder vs drive count, at rest, above this: POS_MISMATCH and no new moves
+    stall_s: float = 10.0  # a move whose encoder makes no progress this long is stopped (motor_recovery.py)
+    max_move_s: float = 300.0  # any move is stopped after this (Motor_Control.py's 5 min, motor_recovery.py's 300 s)
+    mismatch_rev: float = 0.01  # encoder vs drive count at rest, in revolutions, above this: POS_MISMATCH (a warning)
     power_on_speed_rev_s: float = 10.0  # VE a drive has after power-up: found at a connect, its position is lost
     disable_after_move: bool = True
     reissue_max: int = 3  # a move that stood short for no reason is sent again up to this often (the old code's 3)
@@ -105,13 +111,11 @@ def parse_options(options):
         _require("<" not in value, f"{key}: the placeholder {value!r} is still in the config; fill it in")
     for key in ("probe", "side"):
         _require(_NAME.fullmatch(options[key]), f"{key} must be upper-case letters and digits, got {options[key]!r}")
-    for key in ("cm_per_turn", "speed_rev_s", "poll_s", "timeout_s", "move_time_factor", "move_margin_s", "mismatch_cm",
+    for key in ("cm_per_turn", "speed_rev_s", "poll_s", "timeout_s", "stall_s", "max_move_s", "mismatch_rev",
                 "power_on_speed_rev_s"):
         if key in options:
             value = options[key]
             _require(type(value) in (int, float) and math.isfinite(value) and value > 0, f"{key} must be a positive number")
-    if "move_time_factor" in options:
-        _require(options["move_time_factor"] >= 1, "move_time_factor must be at least 1")
     _require(options["stop_switch_mode"] in (1, 2, 3) and type(options["stop_switch_mode"]) is int,
              "stop_switch_mode must be 1, 2 or 3")
     _require(options.get("power_on_speed_rev_s", Options.power_on_speed_rev_s) != options["speed_rev_s"],
@@ -156,7 +160,10 @@ class Sample:
 @dataclass
 class Move:
     target_cm: float
-    deadline: float  # time.monotonic()
+    started: float  # time.monotonic()
+    progress_at: float  # time.monotonic() the encoder last moved
+    progress_cm: float  # encoder position then
+    still_since: float = math.nan  # time.monotonic() RS first showed no motion
     ending: str = ""  # why it is being stopped, once it is
     tries: int = 1  # feeds sent for this destination
     outage: bool = False  # the connection was lost during it: never re-issued
@@ -230,7 +237,7 @@ class MotorModule(DiagnosticModule):
         r["drive_rbv"] = builder.aIn("DRIVE_RBV", EGU="cm", PREC=3, DESC="position, the drive's own count")
         r["pos_lost"] = builder.boolIn("POS_LOST", ZNAM="ok", ONAM="lost", OSV="MAJOR",
                                        DESC="drive power-cycled; Set zero first")
-        r["mismatch"] = builder.boolIn("POS_MISMATCH", ZNAM="ok", ONAM="mismatch", OSV="MAJOR",
+        r["mismatch"] = builder.boolIn("POS_MISMATCH", ZNAM="ok", ONAM="mismatch", OSV="MINOR",
                                        DESC="encoder and drive count disagree")
         r["movn"] = builder.boolIn("MOVN", ZNAM="still", ONAM="moving", DESC="the motor is moving")
         r["target"] = builder.aIn("TARGET", EGU="cm", PREC=3, DESC="destination; at rest the drive's count")
@@ -279,9 +286,6 @@ class MotorModule(DiagnosticModule):
         if self._pos_lost:
             self._refuse("VAL: refused, the drive was power-cycled and lost its position (POS_LOST); "
                          "check where the probe is, then Set zero")
-            return False
-        if self._mismatch:
-            self._refuse("VAL: refused, encoder and drive count disagree (POS_MISMATCH); check the drive, then Set zero")
             return False
         if self._setup_pending and not self._moving:
             self._refuse("VAL: refused, the drive is not set up yet; try again in a moment")
@@ -361,7 +365,7 @@ class MotorModule(DiagnosticModule):
         position_sev = bad if not math.isnan(s.position_cm) else unknown
         self._show("rbv", s.position_cm, *position_sev)
         self._show("drive_rbv", s.drive_cm, *position_sev)
-        self._show("mismatch", int(s.mismatch), *((MAJOR_ALARM, SOFT_ALARM) if s.mismatch else bad))
+        self._show("mismatch", int(s.mismatch), *((MINOR_ALARM, SOFT_ALARM) if s.mismatch else bad))
         self._show("movn", int(s.moving), *bad)
         target = s.target_cm if not math.isnan(s.target_cm) else s.drive_cm
         self._show("target", target, *(bad if not math.isnan(target) else unknown))
@@ -446,7 +450,7 @@ class MotorModule(DiagnosticModule):
                     wait = RECONNECT_DELAYS_S[0 if urgent else min(delay, len(RECONNECT_DELAYS_S) - 1)]
                     self._stop.wait(wait)
                     delay += 1
-                    self._check_deadline_offline()
+                    self._check_ceiling_offline()
                     continue
                 delay = 0
             self._wake.clear()
@@ -480,6 +484,8 @@ class MotorModule(DiagnosticModule):
         self._drive = drive
         self._connected = True
         self._setup_pending = True
+        if self._move is not None:
+            self._move.progress_at = time.monotonic()  # no progress could be seen while the link was down
         self._connects += 1
         self._rec["connected"].set(1)
         self._rec["reconnects"].set(self._connects - 1)
@@ -522,7 +528,7 @@ class MotorModule(DiagnosticModule):
 
     def _lost(self, error):
         """The connection failed. A move under way is kept and followed again after the reconnect (never re-sent), its
-        watchdog still runs, and a STOP not yet answered stays pending."""
+        max_move_s still runs, and a STOP not yet answered stays pending."""
         expected = isinstance(error, (OSError, DriveError, ValueError))
         self._outage.failed(error, "reconnecting", exc_info=not expected)
         text = f"{type(error).__name__}: {error}"
@@ -545,13 +551,13 @@ class MotorModule(DiagnosticModule):
         self._rec["connected"].set(0)
         self._submit(Sample(time.time(), connected=False, stop_pending=stop))
 
-    def _check_deadline_offline(self):
+    def _check_ceiling_offline(self):
         move = self._move
-        if move is not None and not move.ending and time.monotonic() > move.deadline:
+        if move is not None and not move.ending and time.monotonic() - move.started > self.config.max_move_s:
             move.ending = "timed out"
             with self._lock:
                 self._stop_requested = True  # goes out first when the drive answers
-            self._error(f"move to {move.target_cm:g} cm passed its time limit with no connection; "
+            self._error(f"move to {move.target_cm:g} cm passed {self.config.max_move_s:g} s with no connection; "
                         "STOP pending, sent the moment the drive answers")
             self._submit(Sample(time.time(), connected=False, stop_pending=True))
 
@@ -597,18 +603,23 @@ class MotorModule(DiagnosticModule):
 
         move = self._move
         if move is not None:
-            if moving and now > move.deadline and not move.ending:
-                self._call(drive.stop_now)
-                move.ending = "timed out"
-            elif not moving:
+            if moving:
+                move.still_since = math.nan
+                self._watchdog(move, position, now)
+            elif math.isnan(move.still_since):
+                move.still_since = now  # stands: judged SETTLE_S later, as Motor_Control.py waits
+            elif now - move.still_since >= SETTLE_S:
                 move = self._end_move(move, position, alarm_code)
 
         if not moving and move is None and self._setup_pending:
             self._set_up()
             position, drive_count = self._positions()
 
-        mismatch = (not moving and not math.isnan(position)
-                    and abs(position - drive_count) > c.mismatch_cm)
+        mismatch = (not moving and move is None and not math.isnan(position)
+                    and abs(position - drive_count) > c.mismatch_rev * c.cm_per_turn)
+        if mismatch and not self._mismatch:
+            log.warning("motor %s: encoder %.4f cm and drive count %.4f cm disagree by more than %g rev", c.probe,
+                        position, drive_count, c.mismatch_rev)
         self._mismatch = mismatch
 
         busy = moving or move is not None
@@ -623,9 +634,7 @@ class MotorModule(DiagnosticModule):
             elif move is None:
                 self._call(drive.stop_now)  # moving with no move of ours (e.g. still stopping)
         elif target is not None:
-            if mismatch:
-                self._error("move refused: encoder and drive count disagree (POS_MISMATCH)")
-            elif self._pos_lost:
+            if self._pos_lost:
                 self._error("move refused: the position is lost (POS_LOST); Set zero first")
             else:
                 self._start_move(target, position)
@@ -680,9 +689,20 @@ class MotorModule(DiagnosticModule):
     # Commands: the old 45-degree sequence (motion/position_manager.py move_45deg_probes): enable, move, wait until it
     # stands, check the position, move again up to reissue_max times, disable.
 
-    def _deadline(self, distance_cm):
+    def _watchdog(self, move, position, now):
+        """motor_recovery.py's rule: stop a move that makes no encoder progress for stall_s, and any move at
+        max_move_s. A slow move that keeps going is left to finish."""
         c = self.config
-        return abs(distance_cm) / c.speed_cm_s * c.move_time_factor + c.move_margin_s
+        if move.ending:
+            return
+        if not math.isnan(position) and abs(position - move.progress_cm) > PROGRESS_CM:
+            move.progress_at, move.progress_cm = now, position
+        if now - move.progress_at > c.stall_s:
+            self._call(self._drive.stop_now)
+            move.ending = "stalled"
+        elif now - move.started > c.max_move_s:
+            self._call(self._drive.stop_now)
+            move.ending = "timed out"
 
     def _start_move(self, target, position):
         c, drive = self.config, self._drive
@@ -690,13 +710,13 @@ class MotorModule(DiagnosticModule):
         if enabled is False:
             raise DriveError("enable (ME) failed")
         self._call(setattr, drive, "motor_position", target)  # DI + FP
-        duration = self._deadline(target - position)
-        self._move = Move(target, time.monotonic() + duration)
+        now = time.monotonic()
+        self._move = Move(target, started=now, progress_at=now, progress_cm=position)
         self._rec["error"].set("")
-        log.info("motor %s: move %.3f -> %.3f cm (watchdog %.0f s)", c.probe, position, target, duration)
+        log.info("motor %s: move %.3f -> %.3f cm", c.probe, position, target)
 
     def _end_move(self, move, position, alarm_code):
-        """The motor stands. A move that ended short with no reason (no STOP, limit, alarm, time limit, lost
+        """The motor stands. A move that ended short with no reason (no STOP, limit, alarm, watchdog, lost
         connection) is sent again, as the old code did; otherwise the move is over. The Move still under way, or None."""
         c = self.config
         arrived = abs(position - move.target_cm) <= ARRIVED_CM
@@ -706,13 +726,17 @@ class MotorModule(DiagnosticModule):
                      position, move.tries, c.reissue_max)
             self._call(setattr, self._drive, "motor_position", move.target_cm)
             move.tries += 1
-            move.deadline = time.monotonic() + self._deadline(move.target_cm - position)
+            now = time.monotonic()
+            move.started = move.progress_at = now
+            move.progress_cm, move.still_since = position, math.nan
             return move
         self._move = None
         if c.disable_after_move:
             self._call(lambda: self._drive.disable)
         if move.ending == "timed out":
-            self._error(f"move to {move.target_cm:g} cm passed its time limit at {position:.3f} cm; stopped")
+            self._error(f"move to {move.target_cm:g} cm passed {c.max_move_s:g} s at {position:.3f} cm; stopped")
+        elif move.ending == "stalled":
+            self._error(f"move to {move.target_cm:g} cm made no progress for {c.stall_s:g} s at {position:.3f} cm; stopped")
         elif move.ending == "stopped by STOP":
             log.info("motor %s: stopped at %.3f cm on the way to %g cm", c.probe, position, move.target_cm)
         elif move.ending == "new destination":
