@@ -16,7 +16,7 @@ switch, or a stop (ST). A limit switch stops the move and raises the alarm bit t
         Motor_Control(server_ip_addr="127.0.0.1", ...)  # with MOTOR_SERVER_PORT = drive.port
 
 Test hooks: drive.offline() drops every connection and refuses new ones (a drive that is off or unplugged),
-drive.online() takes them again, drive.power_cycle() comes back with position 0 and the power-up speed, drive.stall = True accepts but never answers, drive.mismatch_steps puts the
+drive.online() takes them again, drive.power_cycle() comes back with position 0 and the power-up speed, drive.stall = True accepts but never answers, drive.jam = True freezes a running move, drive.mismatch_steps puts the
 encoder off the drive's count.
 """
 import socket
@@ -42,6 +42,7 @@ class FakeDrive:
         self.ccw_limit = None if ccw_limit_cm is None else self.cm_to_steps(ccw_limit_cm)
         self.speed_scale = speed_scale
         self.stall = False
+        self.jam = False  # a running move stops advancing but the drive still reports motion (a stuck probe)
         self.mismatch_steps = 0
         self.commands = []  # every command received, in order
         self.connections = 0  # connections accepted
@@ -183,7 +184,7 @@ class FakeDrive:
     def _now_position(self):
         """Advance the simulated move to now; called with the lock held."""
         now = time.monotonic()
-        if self._target is not None:
+        if self._target is not None and not self.jam:
             rate = self.velocity * STEPS_PER_REV * self.speed_scale
             direction = 1 if self._target > self._position else -1
             position = self._position + direction * rate * (now - self._since)

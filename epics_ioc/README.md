@@ -47,7 +47,7 @@ Written by clients (access file group `MOTOR`):
 
 | PV | |
 | --- | --- |
-| `VAL` | destination in cm; every write starts a move. Refused while the drive is not connected or not set up yet, or `POS_LOST` or `POS_MISMATCH` is set |
+| `VAL` | destination in cm; every write starts a move. Refused while the drive is not connected or not set up yet, or `POS_LOST` is set |
 | `STOP` | any write stops the motor at once, and cancels a destination not yet sent. Never refused: without a connection it waits (`STOP_PENDING`) and goes first when the drive answers |
 | `SET_ZERO` | write 1: the present position becomes 0 (encoder and drive count), and `POS_LOST` clears. Refused while the probe moves |
 | `CLEAR_ALARM` | write 1: clear the drive's alarm, e.g. after a limit switch |
@@ -63,7 +63,7 @@ Read only:
 | `TARGET` | destination of the move under way; at rest the drive's own count |
 | `STOP_PENDING` | a STOP waits for the drive to answer (MAJOR) |
 | `POS_LOST` | the drive was power-cycled and its position count restarted at 0 (MAJOR). Moves are refused until Set zero |
-| `POS_MISMATCH` | encoder and drive count disagree by more than `mismatch_cm` at rest (MAJOR) |
+| `POS_MISMATCH` | encoder and drive count disagree by more than `mismatch_rev` (0.01 rev) at rest: a warning (MINOR), as `acquisition/motor_recovery.py` warns; moves are still allowed |
 | `STATUS` | the drive's status letters (RS): A alarm, D disabled, F/M moving, P in position, R ready |
 | `ENABLED` | motor current on |
 | `ALARM_CODE`, `ALARM` | the drive's alarm code (AL) and its bits in words (MAJOR while set) |
@@ -95,8 +95,11 @@ A refused write still completes over CA. `ERROR` says why it was refused, and th
   sending one.
 - STOP goes first in every cycle and stays pending until the drive has answered it. If the drive is not answering,
   `STOP_PENDING` shows it, and it goes out first when the drive is back.
-- Watchdog: a move that takes longer than distance / speed x `move_time_factor` + `move_margin_s` is stopped. The
-  clock keeps running through a lost connection: past the limit a STOP is pending.
+- Watchdog, `acquisition/motor_recovery.py`'s rule rather than a time estimate (a clock limit stranded probes
+  mid-travel there): a move whose encoder makes no progress for `stall_s` (10 s) is stopped, and any move at
+  `max_move_s` (300 s, `Motor_Control.py`'s 5 min). A slow move that keeps going is left to finish. Without a
+  connection only `max_move_s` runs; past it a STOP is pending.
+- The motor counts as standing once RS shows no motion for 0.2 s, as `Motor_Control.py` waits before reading.
 - A lost connection does not end the move. The drive finishes or stops it on its own; the IOC reconnects (every 1 s
   while a move or a STOP is pending), follows the move again, and disables the motor once it stands. Nothing is resent.
 - No soft limits. The hardware limit switches stop the motor (`stop_switch_mode`, DL).
