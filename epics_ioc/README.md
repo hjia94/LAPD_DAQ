@@ -113,7 +113,5 @@ call to end.
 
 ## Tests
 
-`python -m unittest tests.test_motor_ioc` runs the IOC against the fake drive, and
-`tests.test_motor_control_keep_open` the driver's two connection modes (docs/tests.md). Try it by hand the same
-way: start `FakeDrive(port=7776, cw_limit_cm=30, ccw_limit_cm=-40).start()` in a Python shell, and point the config
-at `127.0.0.1`.
+`tests/test_motor_ioc.py` (the IOC against the fake drive) and `tests/test_motor_control_keep_open.py` (the driver's
+two connection modes) are described in docs/tests.md. Nothing here has run against a real drive yet.
