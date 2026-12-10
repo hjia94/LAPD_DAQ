@@ -30,3 +30,4 @@ state_dir = "/var/lib/diag-ioc/motor"   # Motor_Control's address cache file
 # move_margin_s = 5.0
 # mismatch_cm = 0.01                # encoder vs drive count at rest, above this: POS_MISMATCH, no new moves
 # disable_after_move = true         # motor current off after every move, as the old 45-degree code did
+# power_on_speed_rev_s = 10.0       # VE right after power-up: seen at a connect, the position is lost (POS_LOST)

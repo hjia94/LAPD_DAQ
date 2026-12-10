@@ -76,6 +76,7 @@ class Options:
     move_time_factor: float = 1.5
     move_margin_s: float = 5.0
     mismatch_cm: float = 0.01  # encoder vs drive count, at rest, above this: POS_MISMATCH and no new moves
+    power_on_speed_rev_s: float = 10.0  # VE a drive has after power-up: found at a connect, its position is lost
     disable_after_move: bool = True
 
     @property
@@ -97,7 +98,8 @@ def parse_options(options):
         _require("<" not in value, f"{key}: the placeholder {value!r} is still in the config; fill it in")
     for key in ("probe", "side"):
         _require(_NAME.fullmatch(options[key]), f"{key} must be upper-case letters and digits, got {options[key]!r}")
-    for key in ("cm_per_turn", "speed_rev_s", "poll_s", "timeout_s", "move_time_factor", "move_margin_s", "mismatch_cm"):
+    for key in ("cm_per_turn", "speed_rev_s", "poll_s", "timeout_s", "move_time_factor", "move_margin_s", "mismatch_cm",
+                "power_on_speed_rev_s"):
         if key in options:
             value = options[key]
             _require(type(value) in (int, float) and math.isfinite(value) and value > 0, f"{key} must be a positive number")
@@ -105,6 +107,8 @@ def parse_options(options):
         _require(options["move_time_factor"] >= 1, "move_time_factor must be at least 1")
     _require(options["stop_switch_mode"] in (1, 2, 3) and type(options["stop_switch_mode"]) is int,
              "stop_switch_mode must be 1, 2 or 3")
+    _require(options.get("power_on_speed_rev_s", Options.power_on_speed_rev_s) != options["speed_rev_s"],
+             "speed_rev_s must differ from power_on_speed_rev_s, or a power cycle cannot be told apart")
     if "port" in options:
         _require(type(options["port"]) is int and 0 < options["port"] < 65536, "port must be a TCP port number")
     if "disable_after_move" in options:
@@ -173,6 +177,7 @@ class MotorModule(DiagnosticModule):
         self._connected = False  # read by the record callbacks
         self._moving = False
         self._mismatch = False
+        self._pos_lost = False  # the drive was power-cycled: its position means nothing until Set zero
         self._connects = 0
         self._call_started = None  # time.monotonic() of the drive call under way
         self._unresponsive = False
@@ -201,6 +206,8 @@ class MotorModule(DiagnosticModule):
         # Set by the worker.
         r["rbv"] = builder.aIn("RBV", EGU="cm", PREC=3, MDEL=-1, DESC="position, encoder")
         r["drive_rbv"] = builder.aIn("DRIVE_RBV", EGU="cm", PREC=3, DESC="position, the drive's own count")
+        r["pos_lost"] = builder.boolIn("POS_LOST", ZNAM="ok", ONAM="lost", OSV="MAJOR",
+                                       DESC="drive power-cycled; Set zero first")
         r["mismatch"] = builder.boolIn("POS_MISMATCH", ZNAM="ok", ONAM="mismatch", OSV="MAJOR",
                                        DESC="encoder and drive count disagree")
         r["movn"] = builder.boolIn("MOVN", ZNAM="still", ONAM="moving", DESC="the motor is moving")
@@ -244,6 +251,10 @@ class MotorModule(DiagnosticModule):
             self._refuse(f"VAL {value}: refused, not a number")
             return False
         if not self._validate_connected(record, value):
+            return False
+        if self._pos_lost:
+            self._refuse("VAL: refused, the drive was power-cycled and lost its position (POS_LOST); "
+                         "check where the probe is, then Set zero")
             return False
         if self._mismatch:
             self._refuse("VAL: refused, encoder and drive count disagree (POS_MISMATCH); check the drive, then Set zero")
@@ -322,6 +333,7 @@ class MotorModule(DiagnosticModule):
         self._submit = host.pipeline.submit
         Path(self.config.state_dir).mkdir(parents=True, exist_ok=True)
         self._rec["connected"].set(0)
+        self._rec["pos_lost"].set(0)
         self._rec["zero_time"].set(0)
         self._rec["zero_from"].set(math.nan)
         for target, name in ((self._run, "drive"), (self._watch, "watch")):
@@ -398,6 +410,8 @@ class MotorModule(DiagnosticModule):
             drive = self._call(lambda: self._drive_class(server_ip_addr=c.address, cm_per_turn=c.cm_per_turn,
                                                          stop_switch_mode=c.stop_switch_mode, msipa_cache_fn=cache,
                                                          name=c.probe, keep_open=True, timeout_s=c.timeout_s))
+            # Before setting the speed: a drive back from a power cut has its power-up speed and has lost its position.
+            speed = self._call(lambda: drive.motor_speed)
             self._call(setattr, drive, "motor_speed", c.speed_rev_s)
         except Exception as e:
             if drive is not None:
@@ -406,16 +420,25 @@ class MotorModule(DiagnosticModule):
             if self._connects == 0:  # after a connection was lost, ERROR keeps what that loss ended
                 self._error(f"no connection to the drive: {type(e).__name__}: {e}")
             return False
+        if abs(speed - c.power_on_speed_rev_s) < 1e-6:
+            self._lose_position(f"the drive reports its power-up speed {speed:g} rev/s")
         self._drive = drive
         self._connected = True
         self._connects += 1
         self._rec["connected"].set(1)
         self._rec["reconnects"].set(self._connects - 1)
-        if self._connects == 1:
+        if self._connects == 1 and not self._pos_lost:
             self._rec["error"].set("")  # the start-up's "no connection"; after a loss, ERROR keeps what it ended
         self._outage.ended()
         log.info("motor %s: connected to the drive at %s:%d", c.probe, c.address, c.port)
         return True
+
+    def _lose_position(self, why):
+        self._pos_lost = True
+        self._rec["pos_lost"].set(1, severity=MAJOR_ALARM, alarm=SOFT_ALARM)
+        text = f"position lost: {why}, so it was power-cycled; check where the probe is, then Set zero"
+        log.warning("motor %s: %s", self.config.probe, text)
+        self._error(text)
 
     def _lost(self, error):
         expected = isinstance(error, (OSError, DriveError, ValueError))
@@ -570,6 +593,9 @@ class MotorModule(DiagnosticModule):
         self._rec["zero_time"].set(time.time())
         self._rec["zero_from"].set(before)
         self._rec["error"].set("")
+        if self._pos_lost:
+            self._pos_lost = False
+            self._rec["pos_lost"].set(0)
         log.info("motor %s: Set zero at %.4f cm", self.config.probe, before)
         return position, drive_count
 

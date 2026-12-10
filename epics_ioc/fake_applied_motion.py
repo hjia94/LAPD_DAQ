@@ -12,7 +12,7 @@ switch, or a stop (ST). A limit switch stops the move and raises the alarm bit t
         Motor_Control(server_ip_addr="127.0.0.1", ...)  # with MOTOR_SERVER_PORT = drive.port
 
 Test hooks: drive.offline() drops every connection and refuses new ones (a drive that is off or unplugged),
-drive.online() takes them again, drive.stall = True accepts but never answers, drive.mismatch_steps puts the
+drive.online() takes them again, drive.power_cycle() comes back with position 0 and the power-up speed, drive.stall = True accepts but never answers, drive.mismatch_steps puts the
 encoder off the drive's count.
 """
 import socket
@@ -24,11 +24,14 @@ STEPS_PER_REV = 20000
 ALARM_CCW_LIMIT = 0x0002
 ALARM_CW_LIMIT = 0x0004
 ALARM_NO_MOVE = 0x1000  # a feed while the motor is disabled
+POWER_ON_VELOCITY = 10.0  # VE after power-up (the old 45-degree code's hint, Motor_Control_1D.py)
 
 
 class FakeDrive:
-    def __init__(self, port=0, cm_per_turn=0.127, cw_limit_cm=None, ccw_limit_cm=None, speed_scale=1.0):
-        """Limits in cm (None: no switch). speed_scale > 1 runs moves faster than VE (shorter tests); < 1 slower."""
+    def __init__(self, port=0, cm_per_turn=0.127, cw_limit_cm=None, ccw_limit_cm=None, speed_scale=1.0,
+                 velocity=POWER_ON_VELOCITY):
+        """Limits in cm (None: no switch). speed_scale > 1 runs moves faster than VE (shorter tests); < 1 slower.
+        velocity: VE at start; the default is a drive just powered up, any other value one that has been set up."""
         self.cm_per_turn = cm_per_turn
         self.cw_limit = None if cw_limit_cm is None else self.cm_to_steps(cw_limit_cm)
         self.ccw_limit = None if ccw_limit_cm is None else self.cm_to_steps(ccw_limit_cm)
@@ -39,7 +42,7 @@ class FakeDrive:
         self.connections = 0  # connections accepted
         self._open = set()  # connections being served
         self.enabled = False
-        self.velocity = 10.0  # VE, rev/s; a power-cycled drive's default
+        self.velocity = velocity  # VE, rev/s
         self.alarm = 0
         self.stop_switch_mode = None
         self._lock = threading.Lock()
@@ -69,6 +72,16 @@ class FakeDrive:
         with self._lock:
             self._now_position()
             return self._target is not None
+
+    def power_cycle(self):
+        """Power off and on: connections drop, the motor stops where it is, and the drive comes back with its
+        power-up state: position counts 0 (wherever the motor is), VE default, disabled, no alarm."""
+        self.close()
+        with self._lock:
+            self._now_position()
+            self._target, self._position, self._since = None, 0.0, time.monotonic()
+        self.velocity, self.enabled, self.alarm, self.mismatch_steps = POWER_ON_VELOCITY, False, 0, 0
+        self.start()
 
     def place(self, cm):
         """Put the motor at `cm` with no move (as if moved by hand while off)."""

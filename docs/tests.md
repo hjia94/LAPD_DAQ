@@ -36,7 +36,7 @@ back-compat.
 | [`test_daq_spool.py`](#test_daq_spoolpy) | 24 | any PC | no |
 | [`test_daq_check_helpers.py`](#test_daq_check_helperspy) | 5 | any PC | no |
 | [`test_motor_control_keep_open.py`](#test_motor_control_keep_openpy) | 4 | any PC | no (fake drive) |
-| [`test_motor_ioc.py`](#test_motor_iocpy) | 17 | any PC | no (fake drive; needs bapsf_epics_core) |
+| [`test_motor_ioc.py`](#test_motor_iocpy) | 19 | any PC | no (fake drive; needs bapsf_epics_core) |
 | [`test_motor_recovery.py`](#test_motor_recoverypy) | 39 | any PC | no |
 | [`test_scope_hw.py`](#test_scope_hwpy) | 2 | hardware PC | **yes** (scope) |
 | [`test_motion_hw.py`](#test_motion_hwpy) | 2 | hardware PC | **yes** (motors) |
@@ -175,8 +175,8 @@ skipped without it; the IOC tests also need softioc and pyepics, and the one PVA
 test needs p4p and kernel IPv6. Each IOC test starts `python -m diag_ioc` in a
 subprocess on a private loopback EPICS environment. Covers: one drive connection for the whole run, start-up reads only,
 a move arrives and disables the motor, STOP, a new destination while moving,
-Set zero (and its refusal while moving), a limit switch and Clear alarm, a lost
-and a silent drive (moves refused, nothing resent), encoder/drive mismatch, the
+Set zero (and its refusal while moving), a limit switch and Clear alarm, a power-cycled drive
+(position lost until Set zero, also at start), a lost and a silent drive (moves refused, nothing resent), encoder/drive mismatch, the
 move watchdog, and which records the access file lets a host write.
 
 ### `test_motor_recovery.py`

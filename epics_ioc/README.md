@@ -47,9 +47,9 @@ Written by clients (access file group `MOTOR`):
 
 | PV | |
 | --- | --- |
-| `VAL` | destination in cm; every write starts a move. Refused while the drive is not connected or `POS_MISMATCH` is set |
+| `VAL` | destination in cm; every write starts a move. Refused while the drive is not connected, or `POS_LOST` or `POS_MISMATCH` is set |
 | `STOP` | any write stops the motor at once, and cancels a destination not yet sent |
-| `SET_ZERO` | write 1: the present position becomes 0 (encoder and drive count). Refused while the probe moves |
+| `SET_ZERO` | write 1: the present position becomes 0 (encoder and drive count), and `POS_LOST` clears. Refused while the probe moves |
 | `CLEAR_ALARM` | write 1: clear the drive's alarm, e.g. after a limit switch |
 
 Read only:
@@ -61,6 +61,7 @@ Read only:
 | `DMOV` | 1 when no move is under way (set last in each update) |
 | `MOVN` | 1 while the motor moves |
 | `TARGET` | destination of the move under way; NaN with none |
+| `POS_LOST` | the drive was power-cycled and its position count restarted at 0 (MAJOR). Moves are refused until Set zero |
 | `POS_MISMATCH` | encoder and drive count disagree by more than `mismatch_cm` at rest (MAJOR) |
 | `STATUS` | the drive's status letters (RS): A alarm, D disabled, F/M moving, P in position, R ready |
 | `ENABLED` | motor current on |
@@ -94,6 +95,12 @@ A refused write still completes over CA. `ERROR` says why it was refused, and th
   sends: decimal replies (IFD), equal encoder and motor resolution (ER/EG), the stop switch mode (DL), and an alarm
   clear when the alarm is not a limit switch. The IOC then sets the speed (VE).
 - At IOC exit a move under way is stopped.
+- A power-cycled drive forgets its position: its count starts again at 0 wherever the probe is. At every connect
+  (IOC start and every reconnect) the IOC reads the drive's speed (VE) before setting it. The power-up value
+  (`power_on_speed_rev_s`, 10 rev/s) means the drive was power-cycled: `POS_LOST` is set and moves are refused until
+  someone checks where the probe is and presses Set zero. A drive that lost only its network keeps its position.
+- If the network goes while the probe moves, the drive finishes that move on its own; the IOC can't stop it until
+  the link is back.
 
 ### The drive connection
 

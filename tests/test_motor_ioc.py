@@ -61,6 +61,7 @@ class OptionsTests(unittest.TestCase):
             (dict(side="west45"), "side must be upper-case"),
             (dict(typo=1), "unknown keys"),
             (dict(move_time_factor=0.5), "move_time_factor must be at least 1"),
+            (dict(speed_rev_s=10), "speed_rev_s must differ from power_on_speed_rev_s"),
         ]:
             with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, message):
                 parse_options(options(**bad))
@@ -77,7 +78,7 @@ class OptionsTests(unittest.TestCase):
 class IocTests(unittest.TestCase):
     """One fake drive and one IOC per test."""
 
-    drive_kwargs = dict(speed_scale=FAST, cw_limit_cm=30, ccw_limit_cm=-40)
+    drive_kwargs = dict(speed_scale=FAST, cw_limit_cm=30, ccw_limit_cm=-40, velocity=4.0)  # set up, not power-cycled
     extra_options = ""
     writers = None  # HAG hosts in the test ACF; None: this host
 
@@ -265,6 +266,24 @@ timeout_s = 1.0
         self.wait_value("CONNECTED", 1, timeout=20)
         self.assertEqual(self.sent("FP"), [])
 
+    def test_a_power_cycle_loses_the_position_until_set_zero(self):
+        self.drive.place(5.0)
+        self.wait_value("RBV", 5.0, tol=1e-3)
+        self.assertEqual(self.get("POS_LOST"), 0)
+        self.drive.power_cycle()
+        self.wait_value("RECONNECTS", 1, timeout=20)
+        self.assertEqual(self.get("POS_LOST"), 1)
+        self.assertEqual(self.get("RBV"), 0)
+        self.assertIn("position lost", self.get("ERROR", as_string=True))
+        self.assertEqual(self.drive.velocity, 4.0)  # set again after the check
+        self.refused("VAL", 1.0, "POS_LOST")
+        self.assertEqual(self.sent("FP"), [])
+        self.assertTrue(self.put("SET_ZERO", 1))
+        self.wait_value("POS_LOST", 0)
+        self.move(1.0)
+        self.wait_value("DMOV", 1)
+        self.assertAlmostEqual(self.get("RBV"), 1.0, places=3)
+
     def test_encoder_and_drive_disagree_no_new_moves(self):
         self.drive.mismatch_steps = 2000  # 0.0127 cm
         self.wait_value("POS_MISMATCH", 1)
@@ -291,7 +310,7 @@ timeout_s = 1.0
 
 class WatchdogTests(IocTests):
     """A move far slower than the configured speed is stopped by the watchdog."""
-    drive_kwargs = dict(speed_scale=0.1)
+    drive_kwargs = dict(speed_scale=0.1, velocity=4.0)
     extra_options = "move_time_factor = 1.0\nmove_margin_s = 1.0"
 
     def test_a_slow_move_is_stopped(self):
@@ -304,6 +323,19 @@ class WatchdogTests(IocTests):
 
 for _name in [n for n in vars(IocTests) if n.startswith("test_")]:
     setattr(WatchdogTests, _name, None)  # run only its own test
+
+
+class PoweredUpAtStartTests(IocTests):
+    """A drive found with its power-up speed when the IOC starts has lost its position too."""
+    drive_kwargs = dict(speed_scale=FAST)  # VE 10: just powered up
+
+    def test_position_lost_at_start(self):
+        self.assertEqual(self.get("POS_LOST"), 1)
+        self.refused("VAL", 1.0, "POS_LOST")
+
+
+for _name in [n for n in vars(IocTests) if n.startswith("test_")]:
+    setattr(PoweredUpAtStartTests, _name, None)
 
 
 class AccessTests(IocTests):
