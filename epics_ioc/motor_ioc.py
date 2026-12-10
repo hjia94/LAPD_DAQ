@@ -201,6 +201,8 @@ class MotorModule(DiagnosticModule):
         self._configured = False  # Motor_Control's configure() has run in this IOC
         self._steps_per_rev = None  # from the drive at rest; kept (and saved) for a reconnect while it moves
         self._connects = 0
+        self._stop_waited = False  # ERROR says a STOP waits for the drive: replaced once the STOP has gone out
+        self._loss_error = None  # ERROR text of a plain connection loss (no move, no STOP): cleared by the reconnect
         self._call_started = None  # time.monotonic() of the drive call under way
         self._unresponsive = False
         self._threads = []
@@ -340,6 +342,7 @@ class MotorModule(DiagnosticModule):
         self._error(text)
 
     def _error(self, text):
+        self._loss_error, self._stop_waited = None, False  # anything newer stays until it is replaced
         self._rec["error"].set(fit_text(text, ERROR_TEXT_BYTES), severity=MINOR_ALARM, alarm=SOFT_ALARM)
 
     def _show(self, key, value, severity=0, alarm=None):
@@ -493,7 +496,10 @@ class MotorModule(DiagnosticModule):
         self._rec["connected"].set(1)
         self._rec["reconnects"].set(self._connects - 1)
         if self._connects == 1 and not self._pos_lost and not self._stop_requested:
-            self._rec["error"].set("")  # the start-up's "no connection"; after a loss, ERROR keeps what it ended
+            self._rec["error"].set("")  # the start-up's "no connection"
+        elif self._loss_error is not None:
+            self._loss_error = None
+            self._rec["error"].set("")  # a plain loss is over; a loss during a move or STOP stays until the next move
         self._outage.ended()
         log.info("motor %s: connected to the drive at %s:%d", c.probe, c.address, c.port)
         return True
@@ -542,11 +548,17 @@ class MotorModule(DiagnosticModule):
         move = self._move
         if move is not None:
             move.outage = True
-            text = (f"connection lost during the move to {move.target_cm:g} cm; the drive goes on alone until it is "
-                    f"back, then STOP works again ({text})")
+            text = (f"connection to the drive lost during the move to {move.target_cm:.3f} cm; the drive may stop or "
+                    f"finish the move on its own; STOP works again once it answers ({text})")
         if stop:
             text = f"STOP pending: the drive is not answering; it is sent the moment it does ({text})"
+        plain = move is None and not stop
+        if plain:
+            text = f"connection to the drive lost ({text}); reconnecting"
         self._error(text)
+        if plain:
+            self._loss_error = text
+        self._stop_waited = stop
         if self._drive is not None:
             self._drive.close()
         self._drive = None
@@ -560,7 +572,7 @@ class MotorModule(DiagnosticModule):
             move.ending = "timed out"
             with self._lock:
                 self._stop_requested = True  # goes out first when the drive answers
-            self._error(f"move to {move.target_cm:g} cm passed {self.config.max_move_s:g} s with no connection; "
+            self._error(f"move to {move.target_cm:.3f} cm passed {self.config.max_move_s:g} s with no connection; "
                         "STOP pending, sent the moment the drive answers")
             self._submit(Sample(time.time(), connected=False, stop_pending=True))
 
@@ -597,6 +609,8 @@ class MotorModule(DiagnosticModule):
             if self._move is not None and not self._move.ending:
                 self._move.ending = "stopped by STOP"
             log.info("motor %s: STOP", c.probe)
+            if self._stop_waited:
+                self._error("connection to the drive was lost; the pending STOP went out once it answered")
 
         letters = self._status_letters()
         moving = bool(MOVING_LETTERS & set(letters))
@@ -726,7 +740,7 @@ class MotorModule(DiagnosticModule):
         arrived = abs(position - move.target_cm) <= ARRIVED_CM
         if (not arrived and not move.ending and not alarm_code and not move.outage and move.tries <= c.reissue_max
                 and not math.isnan(position)):
-            log.info("motor %s: move to %g cm stood at %.4f cm; sending it again (%d of %d)", c.probe, move.target_cm,
+            log.info("motor %s: move to %.3f cm stood at %.4f cm; sending it again (%d of %d)", c.probe, move.target_cm,
                      position, move.tries, c.reissue_max)
             self._call(setattr, self._drive, "motor_position", move.target_cm)
             move.tries += 1
@@ -738,20 +752,20 @@ class MotorModule(DiagnosticModule):
         if c.disable_after_move:
             self._call(lambda: self._drive.disable)
         if move.ending == "timed out":
-            self._error(f"move to {move.target_cm:g} cm passed {c.max_move_s:g} s at {position:.3f} cm; stopped")
+            self._error(f"move to {move.target_cm:.3f} cm passed {c.max_move_s:g} s at {position:.3f} cm; stopped")
         elif move.ending == "stalled":
-            self._error(f"move to {move.target_cm:g} cm made no progress for {c.stall_s:g} s at {position:.3f} cm; stopped")
+            self._error(f"move to {move.target_cm:.3f} cm made no progress for {c.stall_s:g} s at {position:.3f} cm; stopped")
         elif move.ending == "stopped by STOP":
-            log.info("motor %s: stopped at %.3f cm on the way to %g cm", c.probe, position, move.target_cm)
+            log.info("motor %s: stopped at %.3f cm on the way to %.3f cm", c.probe, position, move.target_cm)
         elif move.ending == "new destination":
             pass
         elif not arrived:
             why = (alarm_text(alarm_code) or ("the connection was lost during it" if move.outage else "")
                    or f"still short after {move.tries} tries")
-            self._error(f"move to {move.target_cm:g} cm ended at {position:.3f} cm: {why}")
+            self._error(f"move to {move.target_cm:.3f} cm ended at {position:.3f} cm: {why}")
         elif move.outage:
             self._rec["error"].set("")  # it arrived while the connection was down; nothing went wrong
-        log.info("motor %s: move to %g cm ended at %.3f cm%s", c.probe, move.target_cm, position,
+        log.info("motor %s: move to %.3f cm ended at %.3f cm%s", c.probe, move.target_cm, position,
                  f" ({move.ending})" if move.ending else "")
         return None
 

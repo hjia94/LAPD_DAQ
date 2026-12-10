@@ -80,6 +80,14 @@ bmotion = [
     "bapsf-motion>=2026.6.0b1",
     "xarray",
 ]
+motor-web = [
+    # epics_ioc/motor_web.py, the motor page. The same versions as the pressure and interferometer pages.
+    # pyepics comes with bapsf-epics-core[clients].
+    "fastapi==0.162.0",
+    "starlette==1.10.0",
+    "uvicorn==0.54.0",
+    "websockets==17.4",
+]
 camera = []
 dev = [
     "jupyter",     # running the notebooks/ examples
@@ -99,6 +107,9 @@ lapd-fix-descriptions = "read_and_analyze.fix_channel_descriptions:main"
 
 [tool.setuptools]
 include-package-data = true
+
+[tool.setuptools.package-data]
+epics_ioc = ["motor_web_static/*", "deploy/*"]
 
 [tool.setuptools.packages.find]
 include = [
