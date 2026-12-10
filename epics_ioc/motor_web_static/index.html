@@ -1,0 +1,288 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Probe drive</title>
+<style>
+  :root {
+    --bg: #f6f7f9; --card: #fff; --text: #1b1f24; --muted: #5d6670; --line: #dde1e6;
+    --ok: #1a7f37; --warn: #9a6700; --bad: #cf222e; --accent: #0969da; --stop: #d1242f;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg: #0f1216; --card: #171b21; --text: #e6e9ed; --muted: #9aa4ae; --line: #2b313a;
+            --ok: #3fb950; --warn: #d29922; --bad: #f85149; --accent: #4493f8; --stop: #da3633; }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; font: 16px/1.4 system-ui, -apple-system, "Segoe UI", sans-serif; background: var(--bg); color: var(--text); }
+  header { display: flex; align-items: center; gap: .75rem; padding: .8rem 1rem; border-bottom: 1px solid var(--line); background: var(--card); }
+  header h1 { font-size: 1.1rem; margin: 0; white-space: nowrap; }
+  header .where { font-weight: 600; white-space: nowrap; }
+  header button { margin-left: auto; padding: .35rem .7rem; white-space: nowrap; }
+  main { max-width: 34rem; margin: 0 auto; padding: 1rem; display: grid; grid-template-columns: minmax(0, 1fr); gap: 1rem; }
+  .card { background: var(--card); border: 1px solid var(--line); border-radius: 10px; padding: 1rem; }
+  .position { font: 600 3rem/1.1 ui-monospace, "SF Mono", Menlo, Consolas, monospace; font-variant-numeric: tabular-nums; }
+  .position small { font-size: 1.2rem; color: var(--muted); }
+  .sub { color: var(--muted); margin-top: .3rem; min-height: 1.4em; }
+  .chips { display: flex; flex-wrap: wrap; gap: .4rem; margin-top: .75rem; }
+  .chip { border: 1px solid var(--line); border-radius: 999px; padding: .15rem .6rem; font-size: .85rem; color: var(--muted); }
+  .chip.ok { color: var(--ok); border-color: var(--ok); }
+  .chip.warn { color: var(--warn); border-color: var(--warn); }
+  .chip.bad { color: #fff; background: var(--bad); border-color: var(--bad); }
+  .banner { border-radius: 8px; padding: .6rem .8rem; background: var(--bad); color: #fff; font-weight: 600; }
+  .banner.warn { background: var(--warn); }
+  .error { color: var(--bad); font-size: .9rem; }
+  .last { color: var(--muted); font-size: .85rem; }
+  .row { display: flex; gap: .5rem; align-items: center; }
+  .row + .row { margin-top: .75rem; }
+  label { color: var(--muted); font-size: .9rem; min-width: 3.5rem; }
+  input, select { font: inherit; padding: .5rem; border: 1px solid var(--line); border-radius: 8px; background: var(--bg); color: var(--text); min-width: 0; }
+  input[type=number] { flex: 1; font-variant-numeric: tabular-nums; }
+  button { font: inherit; padding: .55rem 1rem; border-radius: 8px; border: 1px solid var(--line); background: var(--card); color: var(--text); cursor: pointer; }
+  button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+  button:disabled { opacity: .45; cursor: not-allowed; }
+  button.stop { width: 100%; padding: 1.1rem; font-size: 1.5rem; font-weight: 800; letter-spacing: .08em; background: var(--stop); border-color: var(--stop); color: #fff; }
+  .jog button { flex: 1; font-weight: 600; padding-left: .5rem; padding-right: .5rem; min-width: 0; }
+  .secondary { display: flex; gap: .5rem; flex-wrap: wrap; }
+  .secondary button { flex: 1; }
+  .hidden { display: none !important; }
+  dialog { border: 1px solid var(--line); border-radius: 12px; background: var(--card); color: var(--text); max-width: 26rem; width: calc(100% - 2rem); }
+  dialog::backdrop { background: rgba(0,0,0,.45); }
+  dialog .buttons { display: flex; gap: .5rem; justify-content: flex-end; margin-top: 1rem; }
+  .closed { text-align: center; color: var(--bad); font-weight: 600; }
+  .hint { color: var(--muted); font-size: .8rem; text-align: center; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Probe drive</h1>
+  <span class="where" id="where"></span>
+  <button id="change" class="hidden">Change probe</button>
+</header>
+<main>
+  <div id="closed" class="card closed hidden"></div>
+
+  <section id="choose" class="card hidden">
+    <p style="margin-top:0">Choose the probe you are working with.</p>
+    <div class="row"><label for="probe">Port</label><select id="probe"></select></div>
+    <div class="row"><label for="side">Side</label><select id="side"></select></div>
+    <div class="row"><span style="flex:1"></span><button id="open" class="primary">Open</button></div>
+    <p class="error" id="chooseError"></p>
+  </section>
+
+  <section id="drive" class="hidden">
+    <div class="card">
+      <div class="position" id="position">–<small> cm</small></div>
+      <div class="sub" id="motion"></div>
+      <div class="chips" id="chips"></div>
+    </div>
+    <div id="banners" style="display:grid; gap:.5rem; margin-top:1rem"></div>
+
+    <div class="card" style="margin-top:1rem">
+      <button class="stop" id="stop" title="Esc">STOP</button>
+      <p class="hint">Esc also sends STOP</p>
+      <div class="row">
+        <label for="dest">Go to</label>
+        <input id="dest" type="number" step="any" inputmode="decimal" placeholder="cm">
+        <button id="go" class="primary">Go</button>
+      </div>
+      <div class="row jog">
+        <label for="step">Jog</label>
+        <button id="jogDown">−</button>
+        <select id="step"><option>0.01</option><option selected>0.1</option><option>1</option><option>5</option></select>
+        <button id="jogUp">+</button>
+      </div>
+      <div class="row secondary">
+        <button id="zero">Set zero</button>
+        <button id="clear" class="hidden">Clear alarm</button>
+      </div>
+      <p class="error" id="error"></p>
+      <p class="last" id="last"></p>
+    </div>
+  </section>
+</main>
+
+<dialog id="dialog">
+  <p id="dialogText"></p>
+  <div class="buttons"><button id="dialogNo">Cancel</button><button id="dialogYes" class="primary">Yes</button></div>
+</dialog>
+
+<script>
+"use strict";
+const $ = id => document.getElementById(id);
+const STORE = "motor_web.drive";
+let info = null, drive = null, socket = null, latest = null, nextId = 1, note = null;  // note: this page's own message
+const pending = new Map();  // command id -> {what}
+
+function ask(text) {
+  return new Promise(resolve => {
+    $("dialogText").textContent = text;
+    const done = answer => { $("dialog").close(); $("dialogYes").onclick = $("dialogNo").onclick = null; resolve(answer); };
+    $("dialogYes").onclick = () => done(true);
+    $("dialogNo").onclick = () => done(false);
+    $("dialog").showModal();
+  });
+}
+
+function say(text) { note = {text, until: Date.now() + 8000}; render(); }
+
+function send(cmd, extra = {}) {
+  if (!socket || socket.readyState !== WebSocket.OPEN || !drive) return;
+  const id = nextId++;
+  pending.set(id, cmd);
+  socket.send(JSON.stringify({id, drive: drive.key, cmd, ...extra}));
+}
+
+function onReply(m) {
+  if (m.kind === "confirm") {
+    pending.delete(m.id);
+    ask(m.message).then(yes => { if (yes) send("move", {value: m.value, confirm: true}); });
+  } else if (m.kind === "result") {
+    pending.delete(m.id);
+    if (!m.ok) say(m.message);
+  }
+}
+
+// -- choosing the drive -----------------------------------------------------------------------------------------------
+function fillChooser() {
+  const probes = [...new Set(info.drives.map(d => d.probe))];
+  const sides = [...new Set(info.drives.map(d => d.side))];
+  $("probe").innerHTML = '<option value="">choose</option>' + probes.map(p => `<option>${p}</option>`).join("");
+  $("side").innerHTML = '<option value="">choose</option>' + sides.map(s => `<option>${s}</option>`).join("");
+}
+
+function choose(key) {
+  drive = info.drives.find(d => d.key === key) || null;
+  $("choose").classList.toggle("hidden", !!drive);
+  $("drive").classList.toggle("hidden", !drive);
+  $("change").classList.toggle("hidden", !drive);
+  $("where").textContent = drive ? `${drive.probe} · ${drive.side}` : "";
+  if (drive) localStorage.setItem(STORE, key); else localStorage.removeItem(STORE);
+  render();
+}
+
+$("open").onclick = () => {
+  const key = `${$("probe").value}:${$("side").value}`;
+  if (!$("probe").value || !$("side").value) { $("chooseError").textContent = "Choose both the port and the side."; return; }
+  if (!info.drives.some(d => d.key === key)) { $("chooseError").textContent = `No drive is set up for ${$("probe").value} on ${$("side").value}.`; return; }
+  $("chooseError").textContent = "";
+  choose(key);
+};
+$("change").onclick = () => choose(null);
+
+// -- showing it -------------------------------------------------------------------------------------------------------
+const num = (pv, name) => pv[name] ? pv[name].v : null;
+const fmt = (x, digits = 3) => x === null || x === undefined ? "–" : x.toFixed(digits);
+
+function ago(seconds) {
+  if (seconds < 60) return `${Math.max(0, Math.round(seconds))} s ago`;
+  if (seconds < 3600) return `${Math.round(seconds / 60)} min ago`;
+  return `${Math.round(seconds / 3600)} h ago`;
+}
+
+function render() {
+  if (!drive || !latest) return;
+  const d = latest.drives[drive.key];
+  if (!d) return;
+  const pv = d.pv, linked = d.linked;
+  const connected = linked && num(pv, "CONNECTED") === 1;
+  const moving = connected && (num(pv, "DMOV") === 0 || num(pv, "MOVN") === 1);
+  const posLost = num(pv, "POS_LOST") === 1, mismatch = num(pv, "POS_MISMATCH") === 1;
+  const limCw = num(pv, "LIM_CW") === 1, limCcw = num(pv, "LIM_CCW") === 1;
+  const alarm = (pv.ALARM && pv.ALARM.v) || "";
+
+  $("position").innerHTML = `${connected ? fmt(num(pv, "RBV")) : "–"}<small> cm</small>`;
+  const target = num(pv, "TARGET");
+  $("motion").textContent = !linked ? "The IOC cannot be reached" : !connected ? "The drive is not connected"
+    : moving ? (target !== null ? `Moving to ${fmt(target)} cm` : "Moving") : "At rest";
+
+  const chips = [];
+  chips.push(linked ? (connected ? ["ok", "drive connected"] : ["bad", "drive not connected"]) : ["bad", "IOC unreachable"]);
+  if (connected) chips.push(moving ? ["warn", "moving"] : ["ok", "done"]);
+  if (connected) chips.push(num(pv, "ENABLED") === 1 ? ["warn", "motor on"] : ["", "motor off"]);
+  if (limCw) chips.push(["bad", "CW limit"]);
+  if (limCcw) chips.push(["bad", "CCW limit"]);
+  if (alarm && !limCw && !limCcw) chips.push(["bad", `alarm: ${alarm}`]);
+  $("chips").replaceChildren(...chips.map(([cls, text]) => {
+    const el = document.createElement("span");
+    el.className = `chip ${cls}`;
+    el.textContent = text;
+    return el;
+  }));
+
+  const banners = [];
+  if (posLost) banners.push(["", "The drive was power-cycled and has lost its position. Check where the probe is, then Set zero."]);
+  if (mismatch) banners.push(["", "Encoder and drive count disagree. Check the drive, then Set zero."]);
+  if (num(pv, "STAT:STALE") === 1 && connected) banners.push(["warn", "No fresh reading from the drive."]);
+  $("banners").replaceChildren(...banners.map(([cls, text]) => {
+    const el = document.createElement("div");
+    el.className = `banner ${cls}`;
+    el.textContent = text;
+    return el;
+  }));
+
+  const live = socket && socket.readyState === WebSocket.OPEN;
+  $("stop").disabled = !live || !linked;
+  const canMove = live && connected && !posLost && !mismatch;
+  for (const id of ["go", "jogUp", "jogDown"]) $(id).disabled = !canMove;
+  $("zero").disabled = !(live && connected) || moving;
+  $("clear").classList.toggle("hidden", !(alarm || limCw || limCcw));
+  $("clear").disabled = !(live && connected);
+
+  const own = note && Date.now() < note.until ? note.text : "";
+  $("error").textContent = [own, (pv.ERROR && pv.ERROR.v) || ""].filter(Boolean).join(" · ");
+  const last = d.last_command;
+  $("last").textContent = last ? `Last command: ${last.what}, from ${last.by || "unknown"}, ${ago(latest.now - last.at)}${last.ok ? "" : " (not taken)"}` : "";
+}
+
+// -- commands ---------------------------------------------------------------------------------------------------------
+function stop() { send("stop"); }
+$("stop").onclick = stop;
+document.addEventListener("keydown", e => { if (e.key === "Escape" && drive && !$("dialog").open) stop(); });
+
+function move(value) {
+  if (!Number.isFinite(value)) { say("Enter a destination in cm."); return; }
+  send("move", {value});
+}
+$("go").onclick = () => move(parseFloat($("dest").value));
+$("dest").addEventListener("keydown", e => { if (e.key === "Enter") $("go").click(); });
+function jog(sign) {
+  const pv = latest.drives[drive.key].pv;
+  const moving = num(pv, "DMOV") === 0 || num(pv, "MOVN") === 1;
+  const from = moving && num(pv, "TARGET") !== null ? num(pv, "TARGET") : num(pv, "RBV");
+  if (from === null) return;
+  move(Math.round((from + sign * parseFloat($("step").value)) * 1e4) / 1e4);
+}
+$("jogUp").onclick = () => jog(+1);
+$("jogDown").onclick = () => jog(-1);
+$("zero").onclick = async () => {
+  const pv = latest.drives[drive.key].pv;
+  if (await ask(`Make the present position (${fmt(num(pv, "RBV"))} cm) the new zero?`)) send("zero");
+};
+$("clear").onclick = () => send("clear");
+
+// -- the connection ---------------------------------------------------------------------------------------------------
+function closed(text) {
+  $("closed").textContent = text;
+  $("closed").classList.remove("hidden");
+  render();
+}
+
+async function start() {
+  info = await (await fetch("api/info")).json();
+  fillChooser();
+  choose(localStorage.getItem(STORE));
+  const url = new URL("ws", location.href);
+  url.protocol = location.protocol === "https:" ? "wss:" : "ws:";
+  socket = new WebSocket(url);
+  socket.onmessage = event => {
+    const m = JSON.parse(event.data);
+    if (m.kind === "status") { latest = m; render(); } else onReply(m);
+  };
+  socket.onclose = event => closed(event.reason ? `${event.reason}. Reload the page to try again.` : "Disconnected. Reload the page to reconnect.");
+  setInterval(render, 1000);
+}
+start().catch(e => closed(`The page could not start: ${e}`));
+</script>
+</body>
+</html>

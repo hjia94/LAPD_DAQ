@@ -37,6 +37,7 @@ back-compat.
 | [`test_daq_check_helpers.py`](#test_daq_check_helperspy) | 5 | any PC | no |
 | [`test_motor_control_keep_open.py`](#test_motor_control_keep_openpy) | 4 | any PC | no (fake drive) |
 | [`test_motor_ioc.py`](#test_motor_iocpy) | 19 | any PC | no (fake drive; needs bapsf_epics_core) |
+| [`test_motor_web.py`](#test_motor_webpy) | 15 | any PC | no (fake drive; needs bapsf_epics_core, fastapi) |
 | [`test_motor_recovery.py`](#test_motor_recoverypy) | 39 | any PC | no |
 | [`test_scope_hw.py`](#test_scope_hwpy) | 2 | hardware PC | **yes** (scope) |
 | [`test_motion_hw.py`](#test_motion_hwpy) | 2 | hardware PC | **yes** (motors) |
@@ -178,6 +179,17 @@ a move arrives and disables the motor, STOP, a new destination while moving,
 Set zero (and its refusal while moving), a limit switch and Clear alarm, a power-cycled drive
 (position lost until Set zero, also at start), a lost and a silent drive (moves refused, nothing resent), encoder/drive mismatch, the
 move watchdog, and which records the access file lets a host write.
+
+### `test_motor_web.py`
+
+**Subject:** the motor page server (`epics_ioc/motor_web.py`). Command rules run without
+EPICS; the page tests start the fake drive and the motor IOC as `test_motor_ioc.py` does and
+use the page's WebSocket as a browser would.
+**Needs hardware:** no. Needs the `diag_ioc` package, softioc, pyepics, fastapi and httpx;
+skipped without them. Covers: a move from the page, a second page asked before changing the
+destination of a moving probe, STOP from another page, Set zero (refused while moving),
+the rate limit never holding back STOP, the IOC unreachable, viewer limits, and a WebSocket
+from another site refused.
 
 ### `test_motor_recovery.py`
 

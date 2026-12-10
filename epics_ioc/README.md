@@ -9,6 +9,7 @@ PVA). It is the same host the interferometer and pressure IOCs use. This folder 
 | File | What |
 | --- | --- |
 | `motor_ioc.py` | One 1D probe drive (Applied Motion stepper), driven by `motion/Motor_Control_1D.py` in its `keep_open` mode |
+| `motor_web.py`, `motor_web_static/` | The browser page: watch the probe, move it, STOP, Set zero, Clear alarm |
 | `fake_applied_motion.py` | A fake drive on a TCP port, for tests and for trying the IOC without hardware |
 | `deploy/motor.toml.example` | IOC config, with the P29 (WEST45) drive filled in except its address |
 | `deploy/motor.acf` | Access security: what may be written, and from which hosts |
@@ -25,6 +26,8 @@ python3 -m venv ~/motor-venv
 ~/motor-venv/bin/pip install -e <LAPD_DAQ checkout>
 ```
 
+For the page, also `pip install -e "<LAPD_DAQ checkout>[motor-web]"` in the same environment.
+
 `Motor_Control` is imported through the `motion` package, which also loads numpy, h5py, scipy and matplotlib. Set
 `MPLBACKEND=Agg` on a machine with no display.
 
@@ -37,6 +40,16 @@ MPLBACKEND=Agg PYTHONPATH=<LAPD_DAQ checkout> ~/motor-venv/bin/python -m diag_io
 ```
 
 The IOC refuses to start while a `<...>` placeholder is left. `--interactive` opens the IOC shell.
+
+The page reads the same config file, for the drive's port, side and PV prefix (repeat `--config` for more drives):
+
+```
+MPLBACKEND=Agg ~/motor-venv/bin/python -m epics_ioc.motor_web --config /etc/diag-ioc/motor.toml
+```
+
+It serves `127.0.0.1:8082` (`MOTOR_WEB_HOST`, `MOTOR_WEB_PORT`); the lab reaches it through nginx, which must pass the
+`Host` header on (the page refuses a WebSocket whose `Origin` is another site). The page's host must be in the IOC's
+access file, as every writer.
 
 ## Motor PVs
 
@@ -118,7 +131,22 @@ Every other script keeps the default and works as before.
 If a call still hangs, after 3 x `timeout_s` `CONNECTED` goes to 0 and new commands are refused. A STOP waits for that
 call to end.
 
+## The page
+
+- The page talks only to the IOC, over CA. It never opens the drive, so the IOC's checks apply to it as to any client.
+- A page first chooses the probe port and side (P29, WEST45). The browser remembers the choice. This is not a login:
+  anyone who opens the page can move the probe.
+- It shows the position, whether it moves and where to, the motor and limit state, the IOC's `ERROR` text, and the last
+  command from any page with the address it came from.
+- STOP (or Esc) works from every open page, whoever started the move. It is never rate-limited and never waits behind
+  another command.
+- A move sent while the probe moves asks first: "The probe is moving to X cm. Change its destination to Y cm?".
+- Set zero asks first and is refused while the probe moves. Clear alarm shows only when there is an alarm.
+- Moves are off while the position is lost (power cycle) or encoder and drive disagree, until Set zero.
+- At most 20 pages, 3 per address, as on the interferometer page.
+
 ## Tests
 
-`tests/test_motor_ioc.py` (the IOC against the fake drive) and `tests/test_motor_control_keep_open.py` (the driver's
-two connection modes) are described in docs/tests.md. Nothing here has run against a real drive yet.
+`tests/test_motor_ioc.py` (the IOC against the fake drive), `tests/test_motor_web.py` (the page server against the IOC
+and the fake drive) and `tests/test_motor_control_keep_open.py` (the driver's two connection modes) are described in
+docs/tests.md. Nothing here has run against a real drive yet.
