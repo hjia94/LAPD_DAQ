@@ -6,6 +6,7 @@ environment, the fake drive in this process, and reads and writes the PVs over C
 
     python -m unittest tests.test_motor_ioc
 """
+import json
 import socket
 import sys
 import time
@@ -222,6 +223,9 @@ timeout_s = 1.0
         self.assertAlmostEqual(self.get("ZERO_FROM"), 3.0, places=3)
         self.assertGreater(self.get("ZERO_TIME"), 0)
         self.assertEqual(self.get("DRIVE_RBV"), 0)
+        saved = json.loads((Path(self.state) / "P29_WEST45_state.json").read_text())  # kept for an IOC restart
+        self.assertAlmostEqual(saved["zero_from"], 3.0, places=3)
+        self.assertEqual(saved["zero_time"], self.get("ZERO_TIME"))
 
         self.move(10.0)
         self.wait_value("MOVN", 1, timeout=5)

@@ -208,6 +208,7 @@ class MotorModule(DiagnosticModule):
         self._rec = {}
         self._shown = {}  # record key -> (value, severity) last set: unchanged values are not posted again
         self._last_dmov = 0
+        self._zero_time, self._zero_from = 0.0, math.nan  # the last Set zero (also in the state file)
 
     @property
     def _state_path(self):
@@ -389,11 +390,13 @@ class MotorModule(DiagnosticModule):
         Path(self.config.state_dir).mkdir(parents=True, exist_ok=True)
         self._rec["connected"].set(0)
         self._rec["pos_lost"].set(0)
-        self._rec["zero_time"].set(0)
-        self._rec["zero_from"].set(math.nan)
         self._show("stop_pending", 0)
         state = self._load_state()
         self._steps_per_rev = state.get("steps_per_rev")
+        self._zero_time = _finite(state.get("zero_time"), 0.0)  # the last Set zero, kept across IOC restarts
+        self._zero_from = _finite(state.get("zero_from"), math.nan)
+        self._rec["zero_time"].set(self._zero_time)
+        self._rec["zero_from"].set(self._zero_from)
         if state.get("pos_lost"):
             self._lose_position("it was lost before this IOC started and no Set zero has been done since")
         for target, name in ((self._run, "drive"), (self._watch, "watch")):
@@ -572,7 +575,8 @@ class MotorModule(DiagnosticModule):
             return {}
 
     def _save_state(self):
-        state = {"steps_per_rev": self._steps_per_rev, "pos_lost": self._pos_lost}
+        state = {"steps_per_rev": self._steps_per_rev, "pos_lost": self._pos_lost, "zero_time": self._zero_time,
+                 "zero_from": None if math.isnan(self._zero_from) else self._zero_from}
         try:
             tmp = self._state_path.with_suffix(".tmp")
             tmp.write_text(json.dumps(state), encoding="utf-8")
@@ -758,15 +762,20 @@ class MotorModule(DiagnosticModule):
         if position != 0 or drive_count != 0:
             self._error(f"Set zero failed: encoder {position:.4f} cm, drive {drive_count:.4f} cm after it")
             return position, drive_count
-        self._rec["zero_time"].set(time.time())
-        self._rec["zero_from"].set(before)
+        self._zero_time, self._zero_from = time.time(), before
+        self._rec["zero_time"].set(self._zero_time)
+        self._rec["zero_from"].set(self._zero_from)
         self._rec["error"].set("")
         if self._pos_lost:
             self._pos_lost = False
             self._rec["pos_lost"].set(0)
-            self._save_state()
+        self._save_state()
         log.info("motor %s: Set zero at %.4f cm", self.config.probe, before)
         return position, drive_count
+
+
+def _finite(value, default):
+    return float(value) if isinstance(value, (int, float)) and math.isfinite(value) else default
 
 
 def _both_nan(a, b):

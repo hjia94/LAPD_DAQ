@@ -84,7 +84,7 @@ Read only:
 | `CONNECTED` | the drive answers (MAJOR when not) |
 | `ERROR` | the last refused or failed command, in words |
 | `RECONNECTS` | connections regained since the IOC started |
-| `ZERO_TIME`, `ZERO_FROM` | when the last Set zero ran (epoch s) and the position just before it |
+| `ZERO_TIME`, `ZERO_FROM` | when the last Set zero ran (epoch s) and the position just before it; kept in `state_dir` across IOC restarts |
 | `PROBE`, `SIDE`, `CM_PER_TURN`, `SPEED`, `VELO`, `STOP_SWITCH_MODE` | fixed, from the config |
 
 The host adds `STAT:STALE`, `STAT:AGE_S`, ... (bapsf_epics_core README) and `<ioc name>:HEARTBEAT`.
