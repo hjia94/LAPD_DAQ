@@ -64,7 +64,7 @@ Written by clients (access file group `MOTOR`):
 | `STOP` | any write stops the motor at once, and cancels a destination not yet sent. Never refused: without a connection it waits (`STOP_PENDING`) and goes first when the drive answers |
 | `SET_ZERO` | write 1: the present position becomes 0 (encoder and drive count), and `POS_LOST` clears. Refused while the probe moves |
 | `CLEAR_ALARM` | write 1: clear the drive's alarm, e.g. after a limit switch |
-| `SPEED_SET` | speed in rev/s for the next moves (VE), set at rest and kept in `state_dir` across IOC restarts. Refused while the probe moves, below `min_speed_rev_s` (0.5), and at the drive's power-up speed (10 rev/s, which tells a power cycle). No upper limit: a speed the drive does not take leaves the old one, and `ERROR` says so |
+| `SPEED_SET` | speed in rev/s for the next moves (VE), set at rest and kept in `state_dir` across IOC restarts. Refused while the probe moves and below `min_speed_rev_s` (0.5). No upper limit: a speed the drive does not take leaves the old one, and `ERROR` says so |
 
 Read only:
 
@@ -110,7 +110,7 @@ stays until the move ends (cleared if it arrived) or the next move; a STOP that 
   IOC sends them only while the motor stands.
 - A move is the old 45-degree sequence (`position_manager.move_45deg_probes`): enable, send the destination, follow it
   until it stands, compare the position with the destination (to 0.005 cm, the old `round(position, 2)` check), send it
-  again up to `reissue_max` (3) times if it stood short for no reason, then disable (`disable_after_move`). It is never
+  again up to `reissue_max` (3) times if it stood short for no reason, then disable. It is never
   sent again after a STOP, a limit switch, an alarm, the watchdog or a lost connection.
 - A new `VAL` while moving: STOP, wait until it stands, then move to the new destination. The motor page asks before
   sending one.
@@ -129,12 +129,19 @@ stays until the move ends (cleared if it arrived) or the next move; a STOP that 
   encoder and motor resolution ER/EG, the stop switch mode DL) without its alarm clear; otherwise the IOC only reads
   ER/EG. VE is written when it is not the speed in use (`SPEED_SET`'s last value, else `speed_rev_s`). No connect
   clears an alarm: that is Clear alarm's job.
-- At start the IOC does not enable, move or zero the motor. At IOC exit a move under way is stopped.
-- A power-cycled drive forgets its position: its count starts again at 0 wherever the probe is. The IOC reads the
-  drive's speed (VE) at rest before setting it. The power-up value (`power_on_speed_rev_s`, 10 rev/s) means the drive
-  was power-cycled: `POS_LOST` is set and moves are refused until someone checks where the probe is and presses Set
-  zero. `POS_LOST` is saved in `state_dir`, so an IOC restart keeps it. A drive that lost only its network keeps its
-  position.
+- At start the IOC does not enable, move or zero the motor (it disables one found enabled). At IOC exit a move under
+  way is stopped.
+- The motor is always off at rest: no holding current, so less motor noise during data acquisition. Every move ends
+  with MD (disable), whatever ended it, and an enabled motor found at rest (a move that ended while the IOC was away,
+  an IOC restart, another program) is disabled within a poll (MD again at most every 5 s if it stays on).
+- A power-cycled drive forgets its position: both counts start again at 0 wherever the probe is; a drive that lost only
+  its network keeps them. The IOC saves the drive count it last saw at rest (and the destination of a move under way)
+  in `state_dir`. The first reading after every connect, also after an IOC restart, finds the drive count (IP) at
+  exactly 0 and the encoder within `mismatch_rev` of 0 where something else was saved: `POS_LOST` is set and moves are
+  refused until someone checks where the probe is and presses Set zero. `POS_LOST` is saved too, so an IOC restart
+  keeps it. Not seen: a power cycle while the count was 0 anyway (just after Set zero, or parked at 0). This uses only
+  IE and IP, which the old code reads; the old hint "VE back at 10 rev/s" was dropped because VE is saved in the drive
+  (manual p264) and its power-up value is whatever was last saved.
 
 ### Speed and slipping
 

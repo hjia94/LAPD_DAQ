@@ -259,7 +259,7 @@ async def handle_command(message, address, hub, channels, limiter):
             return {"kind": "confirm", "id": cid, "drive": key, "value": value,
                     "message": f"The probe is moving{where}. Change its destination to {value:.3f} cm?"}
         what, put_value = f"move to {value:.3f} cm", value
-    elif cmd == "speed":  # rev/s; the IOC checks it (lowest speed, power-up speed, at rest) and ERROR says why not
+    elif cmd == "speed":  # rev/s; the IOC checks it (lowest speed, at rest) and ERROR says why not
         value = _number(command.get("value"))
         if value is None:
             return dict(reply, ok=False, message="the speed must be a number (rev/s)")
