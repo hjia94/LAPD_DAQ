@@ -42,6 +42,7 @@
   button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
   button:disabled { opacity: .45; cursor: not-allowed; }
   button.stop { width: 100%; padding: 1.1rem; font-size: 1.5rem; font-weight: 800; letter-spacing: .08em; background: var(--stop); border-color: var(--stop); color: #fff; }
+  #sign { padding-left: .7rem; padding-right: .7rem; }
   .jog button { flex: 1; font-weight: 600; padding-left: .5rem; padding-right: .5rem; min-width: 0; }
   .secondary { display: flex; gap: .5rem; flex-wrap: wrap; }
   .secondary button { flex: 1; }
@@ -84,6 +85,7 @@
       <div class="row">
         <label for="dest">Go to</label>
         <input id="dest" type="number" step="any" inputmode="decimal" placeholder="cm">
+        <button id="sign" title="Change the sign (phone keypads may have no minus key)">±</button>
         <button id="go" class="primary">Go</button>
       </div>
       <div class="row jog">
@@ -174,6 +176,9 @@ $("change").onclick = () => choose(null);
 const num = (pv, name) => pv[name] ? pv[name].v : null;
 const fmt = (x, digits = 3) => x === null || x === undefined ? "–" : x.toFixed(digits);
 
+// A record's time stamp (Unix s) as this phone's or computer's local clock time.
+const clock = t => new Date(t * 1000).toLocaleTimeString([], {hour12: false});
+
 function ago(seconds) {
   if (seconds < 60) return `${Math.max(0, Math.round(seconds))} s ago`;
   if (seconds < 3600) return `${Math.round(seconds / 60)} min ago`;
@@ -231,7 +236,8 @@ function render() {
   $("clear").disabled = !(live && connected);
 
   const own = note && Date.now() < note.until ? note.text : "";
-  $("error").textContent = [own, (pv.ERROR && pv.ERROR.v) || ""].filter(Boolean).join(" · ");
+  const error = pv.ERROR && pv.ERROR.v ? (pv.ERROR.t ? `${clock(pv.ERROR.t)} · ` : "") + pv.ERROR.v : "";
+  $("error").textContent = [own, error].filter(Boolean).join(" · ");
   const last = d.last_command;
   $("last").textContent = last ? `Last command: ${last.what}, from ${last.by || "unknown"}, ${ago(latest.now - last.at)}${last.ok ? "" : " (not taken)"}` : "";
 }
@@ -247,13 +253,21 @@ function move(value) {
 }
 $("go").onclick = () => move(parseFloat($("dest").value));
 $("dest").addEventListener("keydown", e => { if (e.key === "Enter") $("go").click(); });
+// Jog counts from TARGET: the destination while moving, the drive's count at rest (not the encoder, whose last digit
+// wanders), so 10.000 + 1 asks for 11.000.
 function jog(sign) {
   const pv = latest.drives[drive.key].pv;
-  const moving = num(pv, "DMOV") === 0 || num(pv, "MOVN") === 1;
-  const from = moving && num(pv, "TARGET") !== null ? num(pv, "TARGET") : num(pv, "RBV");
+  let from = num(pv, "TARGET");
+  if (from === null) from = num(pv, "DRIVE_RBV");
   if (from === null) return;
-  move(Math.round((from + sign * parseFloat($("step").value)) * 1e4) / 1e4);
+  const round3 = x => Math.round(x * 1000) / 1000;
+  move(round3(round3(from) + sign * parseFloat($("step").value)));
 }
+$("sign").onclick = () => {
+  const dest = $("dest"), text = dest.value.trim();
+  if (text === "") { say("Enter the number first, then ±."); return; }
+  dest.value = text.startsWith("-") ? text.slice(1) : "-" + text;
+};
 $("jogUp").onclick = () => jog(+1);
 $("jogDown").onclick = () => jog(-1);
 $("zero").onclick = async () => {

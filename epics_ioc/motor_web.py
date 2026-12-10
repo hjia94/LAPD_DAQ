@@ -146,8 +146,8 @@ class Hub:
             finally:
                 self.viewers -= collections.Counter([address])
 
-    def set_value(self, key, suffix, value, severity):
-        self.values[key][suffix] = {"v": value, "sev": severity}
+    def set_value(self, key, suffix, value, severity, stamp=None):
+        self.values[key][suffix] = {"v": value, "sev": severity, "t": stamp}  # t: the record's time stamp (Unix s)
         self._notify()
 
     def set_linked(self, key, linked):
@@ -206,9 +206,9 @@ class Channels:
         log.info("monitoring %d PVs of %s", len(self._pvs), ", ".join(drives))
 
     def _callback(self, key, suffix, text):
-        def on_update(value=None, char_value=None, severity=None, **kw):
+        def on_update(value=None, char_value=None, severity=None, timestamp=None, **kw):
             value = char_value if text else _number(value)
-            self.loop.call_soon_threadsafe(self.hub.set_value, key, suffix, value, severity)
+            self.loop.call_soon_threadsafe(self.hub.set_value, key, suffix, value, severity, _number(timestamp))
         return on_update
 
     def _connection(self, key):

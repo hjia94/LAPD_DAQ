@@ -252,7 +252,7 @@ timeout_s = 1.0
         self.wait_value("MOVN", 1, timeout=5)
         self.drive.offline()
         self.wait_value("CONNECTED", 0)
-        self.wait_value_text("ERROR", "the drive goes on alone")
+        self.wait_value_text("ERROR", "may stop or finish the move")
         self.refused("VAL", 1.0, "VAL: refused, the drive is not connected")
         feeds = len(self.sent("FP"))
         self.drive.online()
@@ -280,10 +280,16 @@ timeout_s = 1.0
     def test_a_drive_that_stops_answering_is_not_connected(self):
         self.drive.stall = True  # accepts connections, never replies
         self.wait_value("CONNECTED", 0)
+        self.wait_value_text("ERROR", "connection to the drive lost")
+        self.drive.stall = False
+        wait_for(lambda: self.get("ERROR", as_string=True) == "", 20, "ERROR cleared")  # a plain loss is over
+        self.drive.stall = True
+        self.wait_value("CONNECTED", 0)
         self.refused("VAL", 1.0, "VAL: refused, the drive is not connected")
         self.drive.stall = False
         self.wait_value("CONNECTED", 1, timeout=20)
         self.assertEqual(self.sent("FP"), [])
+        self.assertIn("VAL: refused", self.get("ERROR", as_string=True))  # anything newer than the loss stays
 
     def test_a_power_cycle_loses_the_position_until_set_zero(self):
         self.drive.place(5.0)

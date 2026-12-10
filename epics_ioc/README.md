@@ -82,7 +82,7 @@ Read only:
 | `ALARM_CODE`, `ALARM` | the drive's alarm code (AL) and its bits in words (MAJOR while set) |
 | `LIM_CW`, `LIM_CCW` | a limit switch alarm (MAJOR) |
 | `CONNECTED` | the drive answers (MAJOR when not) |
-| `ERROR` | the last refused or failed command, in words |
+| `ERROR` | the last refused or failed command, or a lost connection, in words |
 | `RECONNECTS` | connections regained since the IOC started |
 | `ZERO_TIME`, `ZERO_FROM` | when the last Set zero ran (epoch s) and the position just before it; kept in `state_dir` across IOC restarts |
 | `PROBE`, `SIDE`, `CM_PER_TURN`, `SPEED`, `VELO`, `STOP_SWITCH_MODE` | fixed, from the config |
@@ -90,6 +90,11 @@ Read only:
 The host adds `STAT:STALE`, `STAT:AGE_S`, ... (bapsf_epics_core README) and `<ioc name>:HEARTBEAT`.
 
 A refused write still completes over CA. `ERROR` says why it was refused, and the IOC log names it.
+
+`ERROR` keeps its text until something replaces it, so it can be old: its time stamp says when it was set (the page
+shows it). A lost connection with no move and no STOP involved is cleared when the drive is back. A loss during a move
+stays until the move ends (cleared if it arrived) or the next move; a STOP that waited for the drive is replaced by
+"the pending STOP went out" once it has.
 
 ## How it behaves
 
@@ -113,7 +118,7 @@ A refused write still completes over CA. `ERROR` says why it was refused, and th
   `max_move_s` (300 s, `Motor_Control.py`'s 5 min). A slow move that keeps going is left to finish. Without a
   connection only `max_move_s` runs; past it a STOP is pending.
 - The motor counts as standing once RS shows no motion for 0.2 s, as `Motor_Control.py` waits before reading.
-- A lost connection does not end the move. The drive finishes or stops it on its own; the IOC reconnects (every 1 s
+- A lost connection does not end the move. The drive may stop or finish it on its own; the IOC reconnects (every 1 s
   while a move or a STOP is pending), follows the move again, and disables the motor once it stands. Nothing is resent.
 - No soft limits. The hardware limit switches stop the motor (`stop_switch_mode`, DL).
 - At every connect the IOC sends only RS and IFD (decimal replies); the connect fails if either fails. The rest waits
@@ -149,8 +154,11 @@ If a call still hangs, after 3 x `timeout_s` `CONNECTED` goes to 0 and new comma
 - The page talks only to the IOC, over CA. It never opens the drive, so the IOC's checks apply to it as to any client.
 - A page first chooses the probe port and side (P29, WEST45). The browser remembers the choice. This is not a login:
   anyone who opens the page can move the probe.
-- It shows the position, whether it moves and where to, the motor and limit state, the IOC's `ERROR` text, and the last
-  command from any page with the address it came from.
+- It shows the position, whether it moves and where to, the motor and limit state, the IOC's `ERROR` text with the
+  time it was set, and the last command from any page with the address it came from.
+- Go to takes a position in cm. The ± button changes its sign (phone number pads may have no minus key).
+- Jog moves by the chosen step from `TARGET`: the destination while moving, the drive's count at rest (not the encoder,
+  whose last digit wanders), rounded to 0.001 cm.
 - STOP (or Esc) works from every open page, whoever started the move. It is never rate-limited and never waits behind
   another command.
 - A move sent while the probe moves asks first: "The probe is moving to X cm. Change its destination to Y cm?".
