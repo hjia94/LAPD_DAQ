@@ -37,11 +37,16 @@ class Motor_Control:
     BUF_SIZE = 1024
 
     def __init__(self, server_ip_addr = None, cm_per_turn = 0.254, stop_switch_mode=3, msipa_cache_fn = None, verbose = False, name='not named',
-                 keep_open = False, timeout_s = 2.0):
+                 keep_open = False, timeout_s = 2.0, setup = True):
         """keep_open=False (the default): a new connection for every command, as always.
         keep_open=True: one connection kept open for every command, each connect and reply bounded by timeout_s; a
-        failure raises (OSError, TimeoutError included) after closing it, and the next command opens a new one. For a
-        program that talks to the drive all the time and is the only one that does (the EPICS motor IOC)."""
+        failure raises (OSError, TimeoutError included) after closing it, and the next command opens a new one. A reply
+        that does not answer its command (a drive with a second client can send one client's reply to the other) is
+        a failure too. The first RS and IFD must succeed, or the constructor raises. For a program that talks to the
+        drive all the time and is the only one that does (the EPICS motor IOC).
+        setup=True (the default): configure() runs here, as always (resolution, stop switch mode, alarm check).
+        setup=False: only RS and IFD here; nothing written that changes the drive's set-up (the caller runs configure()
+        or read_steps_per_rev() when the motor is at rest: the drive queues those commands while it moves)."""
 
         self.keep_open = keep_open
         self.timeout_s = timeout_s
@@ -76,7 +81,10 @@ class Motor_Control:
                 print ('status =', t[5:])
                 if t != None: #TODO: link different response to corresponding motor status
                     print('...found')
-                    self.send_text('IFD') #set response format to decimal
+                    reply = self.send_text('IFD') #set response format to decimal
+                    if self.keep_open and reply[2:3] not in ('%', '*'):
+                        self.close()
+                        raise ConnectionError('IFD reply %r: immediate replies may not be decimal' % reply)
                     cur_stat = self.motor_status
 
                 else:
@@ -85,13 +93,22 @@ class Motor_Control:
 
             except TimeoutError:
                 print('...timed out')
+                if self.keep_open:
+                    raise
             except (KeyboardInterrupt,SystemExit):
                 print('...stop finding')
                 raise
 
         with open(self.msipa_cache_fn, 'w') as f:
             f.write(self.server_ip_addr)
-        
+
+        self.__stepsPerRev = None
+        if setup:
+            self.configure()
+
+    def configure(self, clear_alarm=True):
+        """The start-up set-up: equal encoder and motor resolution, the stop switch mode (DL), then an alarm check
+        that clears an alarm other than a CCW limit switch (clear_alarm=False: no alarm check, nothing cleared)."""
         # Setup encoder and motor steps
         self.__stepsPerRev = self.steps_per_rev()
         
@@ -102,6 +119,8 @@ class Motor_Control:
         self.send_text('DL'+self.stop_switch_mode)
         
 
+        if not clear_alarm:
+            return
         # Check and clear alarm present on motor
         alarm = self.check_alarm
         if alarm == False:
@@ -238,6 +257,10 @@ class Motor_Control:
                     raise ConnectionError('the drive closed the connection')
                 self._rx += data
             reply, self._rx = self._rx.split(b'\r', 1)
+            body = reply[2:] if reply.startswith(b'\x00\x07') else reply
+            name = text[:2].encode('ascii')
+            if not (body in (b'%', b'*') or body.startswith(b'?') or body.startswith(name + b'=')):
+                raise ConnectionError('reply %r does not answer %r' % (body, text))
         except OSError:
             self.close()
             raise
@@ -264,6 +287,20 @@ class Motor_Control:
                 return enco_step
             else:
                 return None
+
+    def read_steps_per_rev(self):
+        """Read encoder and motor resolution and use it; writes nothing. The steps/rev, or None if the two differ."""
+        enco_step = int(self.send_text('ER')[5:])
+        motor_step = int(self.send_text('EG')[5:])
+        if enco_step != motor_step:
+            return None
+        self.__stepsPerRev = enco_step
+        return enco_step
+
+    @property
+    def resolution(self):
+        """Steps per revolution in use; None until configure() or read_steps_per_rev()."""
+        return self.__stepsPerRev
 
     def set_steps_per_rev(self, steps):
 

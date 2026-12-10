@@ -6,7 +6,6 @@ environment, the fake drive in this process, and reads and writes the PVs over C
 
     python -m unittest tests.test_motor_ioc
 """
-import math
 import socket
 import sys
 import time
@@ -186,7 +185,7 @@ timeout_s = 1.0
         self.assertEqual(self.get("TARGET"), 6.0)
         self.wait_value("DMOV", 1)
         self.assertAlmostEqual(self.get("RBV"), 6.0, places=3)
-        self.assertTrue(math.isnan(self.get("TARGET")))
+        self.assertAlmostEqual(self.get("TARGET"), 6.0, places=3)  # at rest: the drive's own count
         self.assertFalse(self.drive.enabled)
         self.assertEqual(self.sent("ME", "FP", "MD"), ["ME", "FP", "MD"])
         self.assertEqual(self.get("ERROR", as_string=True), "")
@@ -244,19 +243,35 @@ timeout_s = 1.0
         self.wait_value("DMOV", 1)
         self.assertAlmostEqual(self.get("RBV"), 25.0, places=3)
 
-    def test_a_lost_drive_refuses_moves_and_nothing_is_resent_after_it_returns(self):
+    def test_a_lost_drive_refuses_moves_and_the_move_is_followed_not_resent_after_it_returns(self):
         self.move(25.0)
         self.wait_value("MOVN", 1, timeout=5)
         self.drive.offline()
         self.wait_value("CONNECTED", 0)
-        self.wait_value_text("ERROR", "not resent")
+        self.wait_value_text("ERROR", "the drive goes on alone")
         self.refused("VAL", 1.0, "VAL: refused, the drive is not connected")
         feeds = len(self.sent("FP"))
         self.drive.online()
         self.wait_value("CONNECTED", 1, timeout=20)
         self.assertEqual(self.get("RECONNECTS"), 1)
-        time.sleep(1)
+        self.wait_value("DMOV", 1, timeout=15)
         self.assertEqual(len(self.sent("FP")), feeds)
+        self.assertFalse(self.drive.enabled)  # disabled once it stood, as after any move
+
+    def test_a_stop_while_the_drive_is_unreachable_waits_and_goes_first(self):
+        self.move(25.0)
+        self.wait_value("MOVN", 1, timeout=5)
+        self.drive.offline()
+        self.wait_value("CONNECTED", 0)
+        self.assertTrue(self.put("STOP", 1))
+        self.wait_value("STOP_PENDING", 1, timeout=5)
+        commands = len(self.drive.commands)
+        self.drive.online()
+        self.wait_value("STOP_PENDING", 0, timeout=20)
+        after = [c for c in self.drive.commands[commands:] if c[:2] not in ("RS", "IF")]
+        self.assertEqual(after[0], "ST")  # before any read of the new connection but its RS + IFD
+        self.wait_value("DMOV", 1)
+        self.assertLess(self.get("RBV"), 24.0)
 
     def test_a_drive_that_stops_answering_is_not_connected(self):
         self.drive.stall = True  # accepts connections, never replies
@@ -317,7 +332,7 @@ class WatchdogTests(IocTests):
         self.move(1.0)  # expected 1 / 0.508 + 1 = 3 s; the fake takes 20 s
         self.wait_value("DMOV", 1, timeout=10)
         self.assertLess(self.get("RBV"), 0.5)
-        self.wait_value_text("ERROR", "timed out")
+        self.wait_value_text("ERROR", "passed its time limit")
         self.assertFalse(self.drive.moving)
 
 
