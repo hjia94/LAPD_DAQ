@@ -64,6 +64,7 @@ Written by clients (access file group `MOTOR`):
 | `STOP` | any write stops the motor at once, and cancels a destination not yet sent. Never refused: without a connection it waits (`STOP_PENDING`) and goes first when the drive answers |
 | `SET_ZERO` | write 1: the present position becomes 0 (encoder and drive count), and `POS_LOST` clears. Refused while the probe moves |
 | `CLEAR_ALARM` | write 1: clear the drive's alarm, e.g. after a limit switch |
+| `SPEED_SET` | speed in rev/s for the next moves (VE), set at rest and kept in `state_dir` across IOC restarts. Refused while the probe moves, below `min_speed_rev_s` (0.5), and at the drive's power-up speed (10 rev/s, which tells a power cycle). No upper limit: a speed the drive does not take leaves the old one, and `ERROR` says so |
 
 Read only:
 
@@ -85,7 +86,9 @@ Read only:
 | `ERROR` | the last refused or failed command, or a lost connection, in words |
 | `RECONNECTS` | connections regained since the IOC started |
 | `ZERO_TIME`, `ZERO_FROM` | when the last Set zero ran (epoch s) and the position just before it; kept in `state_dir` across IOC restarts |
-| `PROBE`, `SIDE`, `CM_PER_TURN`, `SPEED`, `VELO`, `STOP_SWITCH_MODE` | fixed, from the config |
+| `SPEED`, `VELO` | the speed in use, rev/s (read back from the drive) and cm/s |
+| `SLIP` | the encoder fell behind the drive count by more than `slip_rev` (0.1 rev) during the last move: a warning (MINOR), the move goes on. Clears at the next move or Set zero |
+| `PROBE`, `SIDE`, `CM_PER_TURN`, `SPEED_DEFAULT` (`speed_rev_s`), `SPEED_MIN` (`min_speed_rev_s`), `STOP_SWITCH_MODE` | fixed, from the config |
 
 The host adds `STAT:STALE`, `STAT:AGE_S`, ... (bapsf_epics_core README) and `<ioc name>:HEARTBEAT`.
 
@@ -124,13 +127,28 @@ stays until the move ends (cleared if it arrived) or the next move; a STOP that 
 - At every connect the IOC sends only RS and IFD (decimal replies); the connect fails if either fails. The rest waits
   until the motor stands. The first time in this IOC, and after a power cycle, `Motor_Control.configure()` runs (equal
   encoder and motor resolution ER/EG, the stop switch mode DL) without its alarm clear; otherwise the IOC only reads
-  ER/EG. VE is written when it is not `speed_rev_s`. No connect clears an alarm: that is Clear alarm's job.
+  ER/EG. VE is written when it is not the speed in use (`SPEED_SET`'s last value, else `speed_rev_s`). No connect
+  clears an alarm: that is Clear alarm's job.
 - At start the IOC does not enable, move or zero the motor. At IOC exit a move under way is stopped.
 - A power-cycled drive forgets its position: its count starts again at 0 wherever the probe is. The IOC reads the
   drive's speed (VE) at rest before setting it. The power-up value (`power_on_speed_rev_s`, 10 rev/s) means the drive
   was power-cycled: `POS_LOST` is set and moves are refused until someone checks where the probe is and presses Set
   zero. `POS_LOST` is saved in `state_dir`, so an IOC restart keeps it. A drive that lost only its network keeps its
   position.
+
+### Speed and slipping
+
+- The speed is changed only at rest: VE is a buffered command, so the drive would queue it mid-move.
+- A stepper pushed too fast can slip: the drive's count goes on, the probe does not. During a move the IOC compares
+  the encoder (IE) with the drive count (IP) every poll; more than `slip_rev` apart on two polls in a row (the distance
+  covered between the two reads is allowed for) sets `SLIP`. It only warns: the person watching decides whether to
+  STOP. At rest the same comparison is `POS_MISMATCH`.
+- After a slip, trust the encoder (`RBV`, the position the page shows), check where the probe really is, and Set zero
+  if needed. A move that slipped stands short by the encoder, so the IOC sends it again like any short move (up to
+  `reissue_max` times). The drive's own count is already there, so these may not move it; `ERROR` then says the move
+  ended short. Not yet seen on P29.
+- A slow speed makes long moves long: a move still running at `max_move_s` (300 s) is stopped. At P29's 0.127 cm per
+  turn, 1 rev/s covers 38 cm in 300 s.
 
 ### The drive connection
 
@@ -163,6 +181,9 @@ If a call still hangs, after 3 x `timeout_s` `CONNECTED` goes to 0 and new comma
   another command.
 - A move sent while the probe moves asks first: "The probe is moving to X cm. Change its destination to Y cm?".
 - Set zero asks first and is refused while the probe moves. Clear alarm shows only when there is an alarm.
+- Speed: a rev/s box with Set (at rest only); below it the speed in use in rev/s and cm/s, the default and the lowest.
+- A slip during a move shows a warning the page can close; the move goes on, and STOP is the person's call. The
+  encoder/drive mismatch warning at rest names the speed when it is not the default.
 - Moves are off while the position is lost (power cycle), until Set zero. Encoder and drive count disagreeing is a
   warning only.
 - A STOP sent while the drive is not answering shows "STOP pending" on every page until it has gone out.

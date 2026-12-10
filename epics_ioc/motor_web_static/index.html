@@ -32,6 +32,10 @@
   .banner { border-radius: 8px; padding: .6rem .8rem; background: var(--bad); color: #fff; font-weight: 600; }
   .banner.warn { background: var(--warn); }
   .error { color: var(--bad); font-size: .9rem; }
+  .hint.left { text-align: left; margin-top: .35rem; }
+  .banner { display: flex; gap: .5rem; align-items: flex-start; }
+  .banner span { flex: 1; }
+  .banner button.close { padding: 0 .4rem; background: transparent; border: none; color: inherit; font-size: 1.2rem; line-height: 1; }
   .last { color: var(--muted); font-size: .85rem; }
   .row { display: flex; gap: .5rem; align-items: center; }
   .row + .row { margin-top: .75rem; }
@@ -98,6 +102,12 @@
         <button id="zero">Set zero</button>
         <button id="clear" class="hidden">Clear alarm</button>
       </div>
+      <div class="row">
+        <label for="speed">Speed</label>
+        <input id="speed" type="number" step="any" inputmode="decimal" placeholder="rev/s">
+        <button id="setSpeed">Set</button>
+      </div>
+      <p class="hint left" id="speedInfo"></p>
       <p class="error" id="error"></p>
       <p class="last" id="last"></p>
     </div>
@@ -114,6 +124,7 @@
 const $ = id => document.getElementById(id);
 const STORE = "motor_web.drive";
 let info = null, drive = null, socket = null, latest = null, nextId = 1, note = null;  // note: this page's own message
+let slipClosed = false;  // this page closed the SLIP warning; it shows again at the next slip
 const pending = new Map();  // command id -> {what}
 
 function ask(text) {
@@ -218,12 +229,35 @@ function render() {
   const banners = [];
   if (linked && num(pv, "STOP_PENDING") === 1) banners.push(["", "STOP pending: the drive is not answering. The STOP goes out the moment it does."]);
   if (posLost) banners.push(["", "The drive was power-cycled and has lost its position. Check where the probe is, then Set zero."]);
-  if (mismatch) banners.push(["warn", "Encoder and drive count disagree. Moves still work; check the drive when you can."]);
+  const speed = num(pv, "SPEED"), speedDefault = num(pv, "SPEED_DEFAULT");
+  const offDefault = speed !== null && speedDefault !== null && Math.abs(speed - speedDefault) > 0.005;
+  const apart = Math.abs((num(pv, "DRIVE_RBV") ?? 0) - (num(pv, "RBV") ?? 0));
+  if (num(pv, "SLIP") === 1 && !slipClosed) {
+    banners.push(["warn", moving
+      ? `The encoder is falling behind the drive count (${fmt(apart)} cm apart now): the motor may be slipping at ` +
+        `${fmt(speed, 2)} rev/s. The move goes on; press STOP if you want it to stop.`
+      : `The encoder fell behind the drive count during the last move, at ${fmt(speed, 2)} rev/s: the motor may have slipped.`,
+      () => { slipClosed = true; render(); }]);
+  }
+  if (num(pv, "SLIP") !== 1) slipClosed = false;
+  if (mismatch) banners.push(["warn", "Encoder and drive count disagree" +
+    (offDefault ? ` (speed ${fmt(speed, 2)} rev/s, default ${fmt(speedDefault, 2)}: the motor may have slipped)` : "") +
+    ". Moves still work. The position shown is the encoder's; check where the probe is and Set zero if needed."]);
   if (num(pv, "STAT:STALE") === 1 && connected) banners.push(["warn", "No fresh reading from the drive."]);
-  $("banners").replaceChildren(...banners.map(([cls, text]) => {
+  $("banners").replaceChildren(...banners.map(([cls, text, close]) => {
     const el = document.createElement("div");
     el.className = `banner ${cls}`;
-    el.textContent = text;
+    const span = document.createElement("span");
+    span.textContent = text;
+    el.append(span);
+    if (close) {
+      const button = document.createElement("button");
+      button.className = "close";
+      button.title = "Close this warning";
+      button.textContent = "×";
+      button.onclick = close;
+      el.append(button);
+    }
     return el;
   }));
 
@@ -232,6 +266,12 @@ function render() {
   const canMove = live && connected && !posLost;
   for (const id of ["go", "jogUp", "jogDown"]) $(id).disabled = !canMove;
   $("zero").disabled = !(live && connected) || moving;
+  $("setSpeed").disabled = !(live && connected) || moving;
+  const cmPerTurn = num(pv, "CM_PER_TURN");
+  $("speedInfo").textContent = speed === null ? "" : `Now ${fmt(speed, 2)} rev/s` +
+    (cmPerTurn !== null ? ` = ${fmt(speed * cmPerTurn, 3)} cm/s` : "") +
+    (speedDefault !== null ? `, default ${fmt(speedDefault, 2)}` : "") +
+    (num(pv, "SPEED_MIN") !== null ? `, lowest ${fmt(num(pv, "SPEED_MIN"), 2)}` : "") + ". Changes at rest only.";
   $("clear").classList.toggle("hidden", !(alarm || limCw || limCcw));
   $("clear").disabled = !(live && connected);
 
@@ -275,6 +315,13 @@ $("zero").onclick = async () => {
   if (await ask(`Make the present position (${fmt(num(pv, "RBV"))} cm) the new zero?`)) send("zero");
 };
 $("clear").onclick = () => send("clear");
+$("setSpeed").onclick = () => {
+  const value = parseFloat($("speed").value);
+  if (!Number.isFinite(value)) { say("Enter a speed in rev/s."); return; }
+  send("speed", {value});
+  $("speed").value = "";
+};
+$("speed").addEventListener("keydown", e => { if (e.key === "Enter") $("setSpeed").click(); });
 
 // -- the connection ---------------------------------------------------------------------------------------------------
 function closed(text) {

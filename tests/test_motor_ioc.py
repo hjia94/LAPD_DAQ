@@ -62,6 +62,7 @@ class OptionsTests(unittest.TestCase):
             (dict(typo=1), "unknown keys"),
             (dict(stall_s=0), "stall_s must be a positive number"),
             (dict(speed_rev_s=10), "speed_rev_s must differ from power_on_speed_rev_s"),
+            (dict(min_speed_rev_s=5), "min_speed_rev_s must not be above speed_rev_s"),
         ]:
             with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, message):
                 parse_options(options(**bad))
@@ -309,6 +310,23 @@ timeout_s = 1.0
         self.wait_value("DMOV", 1)
         self.assertAlmostEqual(self.get("RBV"), 1.0, places=3)
 
+    def test_speed_set_at_rest_is_kept_and_refused_at_the_power_up_speed_or_while_moving(self):
+        self.assertEqual((self.get("SPEED"), self.get("SPEED_SET")), (4.0, 4.0))
+        self.assertTrue(self.put("SPEED_SET", 2.5))
+        self.wait_value("SPEED", 2.5, tol=1e-3)
+        self.assertAlmostEqual(self.get("VELO"), 2.5 * 0.127, places=4)
+        self.assertEqual(self.drive.velocity, 2.5)
+        saved = json.loads((Path(self.state) / "P29_WEST45_state.json").read_text())  # kept for an IOC restart
+        self.assertEqual(saved["speed_rev_s"], 2.5)
+        self.refused("SPEED_SET", 10.0, "power-up speed")
+        self.refused("SPEED_SET", 0.1, "lowest allowed speed")
+        self.assertEqual(self.drive.velocity, 2.5)
+        self.move(25.0)
+        self.wait_value("MOVN", 1, timeout=5)
+        self.refused("SPEED_SET", 3.0, "SPEED_SET: refused while the probe moves")
+        self.wait_value("DMOV", 1)
+        self.assertEqual(self.drive.velocity, 2.5)
+
     def test_encoder_and_drive_disagree_is_a_warning(self):
         self.drive.mismatch_steps = 2000  # 0.1 rev
         self.wait_value("POS_MISMATCH", 1)
@@ -316,9 +334,9 @@ timeout_s = 1.0
         self.wait_value("DMOV", 1)
 
     def test_only_command_records_are_writable(self):
-        for name in ("VAL", "STOP", "SET_ZERO", "CLEAR_ALARM"):
+        for name in ("VAL", "STOP", "SET_ZERO", "CLEAR_ALARM", "SPEED_SET"):
             self.assertTrue(self.epics.get_pv(f"{P}:{name}", connect=True, timeout=5).write_access, name)
-        for name in ("RBV", "DMOV", "TARGET", "CONNECTED", "ERROR", "SPEED"):
+        for name in ("RBV", "DMOV", "TARGET", "CONNECTED", "ERROR", "SPEED", "SLIP"):
             self.assertFalse(self.epics.get_pv(f"{P}:{name}", connect=True, timeout=5).write_access, name)
 
     @unittest.skipUnless(pva_available(), "needs p4p and kernel IPv6")
@@ -340,6 +358,11 @@ class WatchdogTests(IocTests):
     def test_a_slow_move_that_keeps_going_is_left_alone_and_a_stuck_one_is_stopped(self):
         self.move(1.0)
         time.sleep(4)  # longer than stall_s: still progressing, so not stopped
+        self.assertEqual(self.get("DMOV"), 0)
+        self.assertEqual(self.sent("ST"), [])
+        self.assertEqual(self.get("SLIP"), 0)
+        self.drive.mismatch_steps = -4000  # the encoder falls 0.2 rev behind: warned about, the move goes on
+        self.wait_value("SLIP", 1)
         self.assertEqual(self.get("DMOV"), 0)
         self.assertEqual(self.sent("ST"), [])
         self.drive.jam = True
@@ -371,7 +394,7 @@ class AccessTests(IocTests):
     writers = ["some-other-host"]
 
     def test_an_unlisted_host_cannot_move(self):
-        for name in ("VAL", "STOP", "SET_ZERO", "CLEAR_ALARM"):
+        for name in ("VAL", "STOP", "SET_ZERO", "CLEAR_ALARM", "SPEED_SET"):
             self.assertFalse(self.epics.get_pv(f"{P}:{name}", connect=True, timeout=5).write_access, name)
 
 

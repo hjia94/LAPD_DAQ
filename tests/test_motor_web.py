@@ -69,10 +69,13 @@ class CommandTests(unittest.TestCase):
         self.assertTrue(self.send(cmd="stop")["ok"])
         self.assertEqual(self.channels.puts, [("P29:WEST45", "STOP", 1)])
 
-    def test_set_zero_is_refused_while_moving(self):
+    def test_set_zero_and_speed_are_refused_while_moving(self):
+        self.assertTrue(self.send(cmd="speed", value=2.5)["ok"])
+        self.assertEqual(self.channels.puts, [("P29:WEST45", "SPEED_SET", 2.5)])
         self.moving()
         self.assertIn("refused while the probe moves", self.send(cmd="zero")["message"])
-        self.assertEqual(self.channels.puts, [])
+        self.assertIn("only be changed at rest", self.send(cmd="speed", value=3)["message"])
+        self.assertEqual(len(self.channels.puts), 1)
 
     def test_bad_commands_are_answered_not_raised(self):
         for fields, text in [(dict(cmd="jump"), "unknown drive or command"), (dict(cmd="move", value="far"), "must be a number"),
@@ -180,7 +183,7 @@ class PageTests(ioc_tests.IocTests):
         self.assertLess(drive["pv"]["RBV"]["v"], 25.0 - 1e-3)
         self.assertEqual(self.status(second)["last_command"]["what"], "STOP")
 
-    def test_set_zero_from_the_page(self):
+    def test_set_zero_and_speed_from_the_page(self):
         ws = self.socket()
         self.status(ws, lambda d: d["pv"].get("CONNECTED", {}).get("v") == 1)
         self.assertTrue(self.send(ws, "move", value=1.0)["ok"])
@@ -188,6 +191,8 @@ class PageTests(ioc_tests.IocTests):
         self.assertTrue(self.send(ws, "zero")["ok"])
         drive = self.status(ws, lambda d: d["pv"]["RBV"]["v"] == 0.0)
         self.assertAlmostEqual(drive["pv"]["ZERO_FROM"]["v"], 1.0, places=3)
+        self.assertTrue(self.send(ws, "speed", value=2.5)["ok"])
+        self.status(ws, lambda d: d["pv"]["SPEED"]["v"] == 2.5)
 
     def test_viewer_limits_and_other_sites_are_refused(self):
         from starlette.websockets import WebSocketDisconnect
