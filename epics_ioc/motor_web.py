@@ -66,7 +66,7 @@ LOG_LINES_PER_MIN = 30
 # The PVs each page shows, after the drive's prefix. Text ones are read as text.
 NUMBERS = ("RBV", "DRIVE_RBV", "DMOV", "MOVN", "TARGET", "POS_LOST", "POS_MISMATCH", "ENABLED", "ALARM_CODE", "LIM_CW",
            "LIM_CCW", "CONNECTED", "STOP_PENDING", "ZERO_TIME", "ZERO_FROM", "SPEED", "VELO", "SPEED_SET", "SPEED_DEFAULT",
-           "SPEED_MIN", "CM_PER_TURN", "SLIP", "STAT:STALE")
+           "SPEED_MIN", "SPEED_MAX", "CM_PER_TURN", "SLIP", "STAT:STALE")
 TEXTS = ("STATUS", "ALARM", "ERROR")
 COMMANDS = {"move": "VAL", "stop": "STOP", "zero": "SET_ZERO", "clear": "CLEAR_ALARM", "speed": "SPEED_SET"}
 

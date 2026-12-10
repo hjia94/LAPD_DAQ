@@ -44,6 +44,7 @@ class FakeDrive:
         self.stall = False
         self.jam = False  # a running move stops advancing but the drive still reports motion (a stuck probe)
         self.mismatch_steps = 0
+        self.power_up_mode = 2  # PM: 2 = SCL, motor on at power-up (as P29); 5 = motor off
         self.commands = []  # every command received, in order
         self.connections = 0  # connections accepted
         self._open = set()  # connections being served
@@ -81,12 +82,14 @@ class FakeDrive:
 
     def power_cycle(self):
         """Power off and on: connections drop, the motor stops where it is, and the drive comes back with its
-        power-up state: position counts 0 (wherever the motor is), VE default, disabled, no alarm."""
+        power-up state: position counts 0 (wherever the motor is), VE default, motor on if power_up_mode is 2 or 8
+        (P29's drive powers up with the motor on), no alarm."""
         self.close()
         with self._lock:
             self._now_position()
             self._target, self._position, self._since = None, 0.0, time.monotonic()
-        self.velocity, self.enabled, self.alarm, self.mismatch_steps = POWER_ON_VELOCITY, False, 0, 0
+        self.velocity, self.alarm, self.mismatch_steps = POWER_ON_VELOCITY, 0, 0
+        self.enabled = self.power_up_mode in (2, 8)
         self.start()
 
     def place(self, cm):
@@ -241,6 +244,8 @@ class FakeDrive:
             return f"IP={position}"
         if name in ("ER", "EG"):
             return "%" if arg else f"{name}={STEPS_PER_REV}"
+        if name == "PM":
+            return f"PM={self.power_up_mode}"
         if name == "VE":
             if arg:
                 self.velocity = float(arg)

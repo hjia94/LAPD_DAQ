@@ -63,6 +63,7 @@ class OptionsTests(unittest.TestCase):
             (dict(stall_s=0), "stall_s must be a positive number"),
             (dict(power_on_speed_rev_s=10), "power_on_speed_rev_s was removed"),
             (dict(disable_after_move=False), "disable_after_move was removed"),
+            (dict(max_speed_rev_s=3), "max_speed_rev_s must not be below speed_rev_s"),
             (dict(min_speed_rev_s=5), "min_speed_rev_s must not be above speed_rev_s"),
         ]:
             with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, message):
@@ -121,6 +122,7 @@ stop_switch_mode = 2
 speed_rev_s = 4
 state_dir = "{self.state}"
 timeout_s = 1.0
+max_speed_rev_s = 15
 {self.extra_options}
 """
 
@@ -305,6 +307,7 @@ timeout_s = 1.0
         self.wait_value("RECONNECTS", 1, timeout=20)
         self.wait_value("POS_LOST", 1, timeout=5)
         self.assertEqual(self.get("RBV"), 0)
+        self.assertEqual(read_pv(f"{P}:RBV")["severity"], 3)  # INVALID: a count since the power cycle
         self.assertIn("position lost", self.get("ERROR", as_string=True))
         self.assertEqual(self.drive.velocity, 4.0)  # set again after the check
         self.refused("VAL", 1.0, "POS_LOST")
@@ -324,12 +327,24 @@ timeout_s = 1.0
         saved = json.loads((Path(self.state) / "P29_WEST45_state.json").read_text())  # kept for an IOC restart
         self.assertEqual(saved["speed_rev_s"], 2.5)
         self.refused("SPEED_SET", 0.1, "lowest allowed speed")
+        self.refused("SPEED_SET", 16.0, "highest allowed speed")
         self.assertEqual(self.drive.velocity, 2.5)
         self.move(25.0)
         self.wait_value("MOVN", 1, timeout=5)
         self.refused("SPEED_SET", 3.0, "SPEED_SET: refused while the probe moves")
         self.wait_value("DMOV", 1)
         self.assertEqual(self.drive.velocity, 2.5)
+
+    def test_a_power_cycle_at_count_0_is_told_by_the_motor_on(self):
+        state = Path(self.state) / "P29_WEST45_state.json"
+        wait_for(lambda: state.exists() and json.loads(state.read_text()).get("rest_disabled") is True
+                 and json.loads(state.read_text()).get("power_up_enabled") is True, 10, "rest and PM saved")
+        self.assertEqual(self.get("DRIVE_RBV"), 0)
+        self.drive.power_cycle()  # PM 2: comes back with the motor on, counts 0 as before
+        self.wait_value("RECONNECTS", 1, timeout=20)
+        self.wait_value("POS_LOST", 1, timeout=5)
+        self.assertIn("motor is on at rest", self.get("ERROR", as_string=True))
+        self.wait_value("ENABLED", 0, timeout=10)  # and switched off
 
     def test_a_motor_found_enabled_at_rest_is_disabled(self):
         self.wait_value("ENABLED", 0)

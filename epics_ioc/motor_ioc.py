@@ -94,7 +94,8 @@ class Options:
     max_move_s: float = 300.0  # any move is stopped after this (Motor_Control.py's 5 min, motor_recovery.py's 300 s)
     mismatch_rev: float = 0.01  # encoder vs drive count at rest, in revolutions, above this: POS_MISMATCH (a warning)
     reissue_max: int = 3  # a move that stood short for no reason is sent again up to this often (the old code's 3)
-    min_speed_rev_s: float = 0.5  # SPEED_SET below this is refused (no upper limit: the drive's own range applies)
+    min_speed_rev_s: float = 0.5  # SPEED_SET below this is refused
+    max_speed_rev_s: float = math.inf  # SPEED_SET above this is refused; unset: no limit (the drive's own range)
     slip_rev: float = 0.1  # during a move, encoder behind the drive count by more than this: SLIP (a warning)
 
     @property
@@ -102,9 +103,11 @@ class Options:
         return self.speed_rev_s * self.cm_per_turn
 
     def speed_problem(self, speed):
-        """Why a speed (rev/s) cannot be set, or None. No upper limit: the drive refuses what it cannot do."""
+        """Why a speed (rev/s) cannot be set, or None. Without max_speed_rev_s the drive refuses what it cannot do."""
         if not math.isfinite(speed) or speed < self.min_speed_rev_s:
             return f"below the lowest allowed speed {self.min_speed_rev_s:g} rev/s (min_speed_rev_s)"
+        if speed > self.max_speed_rev_s:
+            return f"above the highest allowed speed {self.max_speed_rev_s:g} rev/s (max_speed_rev_s)"
         return None
 
 
@@ -128,7 +131,7 @@ def parse_options(options):
     for key in ("probe", "side"):
         _require(_NAME.fullmatch(options[key]), f"{key} must be upper-case letters and digits, got {options[key]!r}")
     for key in ("cm_per_turn", "speed_rev_s", "poll_s", "timeout_s", "stall_s", "max_move_s", "mismatch_rev",
-                "min_speed_rev_s", "slip_rev"):
+                "min_speed_rev_s", "max_speed_rev_s", "slip_rev"):
         if key in options:
             value = options[key]
             _require(type(value) in (int, float) and math.isfinite(value) and value > 0, f"{key} must be a positive number")
@@ -136,6 +139,8 @@ def parse_options(options):
              "stop_switch_mode must be 1, 2 or 3")
     _require(options.get("min_speed_rev_s", Options.min_speed_rev_s) <= options["speed_rev_s"],
              "min_speed_rev_s must not be above speed_rev_s")
+    _require(options.get("max_speed_rev_s", math.inf) >= options["speed_rev_s"],
+             "max_speed_rev_s must not be below speed_rev_s")
     if "port" in options:
         _require(type(options["port"]) is int and 0 < options["port"] < 65536, "port must be a TCP port number")
     if "reissue_max" in options:
@@ -170,6 +175,7 @@ class Sample:
     target_cm: float = math.nan  # destination of the move under way; NaN with none
     stop_pending: bool = False
     slip: bool = False
+    pos_lost: bool = False
 
 
 @dataclass
@@ -219,6 +225,9 @@ class MotorModule(DiagnosticModule):
         self._rest_cm = math.nan  # the drive count (IP) last seen at rest; NaN: never (state file)
         self._move_target_cm = None  # destination of the move under way, kept for a restart (state file)
         self._disable_sent = -math.inf  # time.monotonic() of the last MD
+        self._power_up_enabled = None  # the drive powers up with the motor on (PM 2 or 8); None: not known
+        self._rest_disabled = None  # the motor was off when the IOC last saw it at rest; None: not known
+        self._last_alarm = None  # AL code last logged
         self._check_counts = False  # after a connect: are the counts back at 0 (a power cycle)?
         self._pos_lost = False  # the drive was power-cycled: its position means nothing until Set zero
         self._setup_pending = True  # set up (resolution, DL, VE) once the motor is at rest after a connect
@@ -297,6 +306,8 @@ class MotorModule(DiagnosticModule):
                                 DESC="speed in use, cm/s")
         builder.aIn("SPEED_DEFAULT", initial_value=c.speed_rev_s, PREC=3, EGU="rev/s", DESC="config speed_rev_s")
         builder.aIn("SPEED_MIN", initial_value=c.min_speed_rev_s, PREC=3, EGU="rev/s", DESC="lowest SPEED_SET")
+        builder.aIn("SPEED_MAX", initial_value=c.max_speed_rev_s if math.isfinite(c.max_speed_rev_s) else math.nan,
+                    PREC=3, EGU="rev/s", DESC="highest SPEED_SET; NaN: no limit")
         builder.longIn("STOP_SWITCH_MODE", initial_value=c.stop_switch_mode, DESC="DL: 1 open, 2 closed, 3 none")
         return None
 
@@ -421,13 +432,15 @@ class MotorModule(DiagnosticModule):
         bad = (0, None) if s.connected else (INVALID_ALARM, READ_ALARM)
         unknown = (INVALID_ALARM, READ_ALARM)
         position_sev = bad if not math.isnan(s.position_cm) else unknown
+        if s.pos_lost and s.connected:
+            position_sev = (INVALID_ALARM, SOFT_ALARM)  # a count since a power cycle: not where the probe is
         self._show("rbv", s.position_cm, *position_sev)
         self._show("drive_rbv", s.drive_cm, *position_sev)
         self._show("mismatch", int(s.mismatch), *((MINOR_ALARM, SOFT_ALARM) if s.mismatch else bad))
         self._show("slip", int(s.slip), *((MINOR_ALARM, SOFT_ALARM) if s.slip else bad))
         self._show("movn", int(s.moving), *bad)
         target = s.target_cm if not math.isnan(s.target_cm) else s.drive_cm
-        self._show("target", target, *(bad if not math.isnan(target) else unknown))
+        self._show("target", target, *(position_sev if not math.isnan(target) else unknown))
         self._show("status", fit_text(s.letters, STRING_BYTES), *bad)
         self._show("enabled", int(s.connected and "D" not in s.letters), *bad)
         alarm = (MAJOR_ALARM, SOFT_ALARM) if s.alarm_code else bad
@@ -455,6 +468,8 @@ class MotorModule(DiagnosticModule):
         self._zero_from = _finite(state.get("zero_from"), math.nan)
         self._rest_cm = _finite(state.get("rest_count_cm"), math.nan)
         self._move_target_cm = _finite(state.get("move_target_cm"), None)
+        self._power_up_enabled = state.get("power_up_enabled") if type(state.get("power_up_enabled")) is bool else None
+        self._rest_disabled = state.get("rest_disabled") if type(state.get("rest_disabled")) is bool else None
         speed = _finite(state.get("speed_rev_s"), math.nan)
         if not math.isnan(speed) and self.config.speed_problem(speed) is None:
             self._speed = speed  # the last SPEED_SET survives an IOC restart
@@ -574,7 +589,8 @@ class MotorModule(DiagnosticModule):
         (equal resolutions, DL) without its alarm clear; otherwise only reads. VE is written if it is not the speed."""
         c, drive = self.config, self._drive
         speed = self._call(lambda: drive.motor_speed)
-        if not self._configured:
+        configured = not self._configured
+        if configured:
             self._call(drive.configure, False)
             steps = drive.resolution
             self._configured = True
@@ -582,6 +598,9 @@ class MotorModule(DiagnosticModule):
             steps = self._call(drive.read_steps_per_rev)
         if not steps:
             raise DriveError("encoder and motor resolution (ER, EG) differ and could not be made equal")
+        log.info("motor %s: resolution ER = EG = %d steps/rev (%s)", c.probe, steps,
+                 "configure() ran" if configured else "read only")
+        self._read_power_up_mode()
         if abs(speed - self._speed) > VE_STEP_REV_S:
             self._call(setattr, drive, "motor_speed", self._speed)
             log.info("motor %s: speed VE %g -> %g rev/s", c.probe, speed, self._speed)
@@ -591,21 +610,43 @@ class MotorModule(DiagnosticModule):
         self._setup_pending = False
         self._save_state()
 
-    def _check_power_cycle(self, position, drive_count):
-        """First reading after a connect. A power cycle starts both counts again at 0 wherever the probe is; a lost
-        network keeps them. So the drive count (IP) exactly 0, and the encoder within mismatch_rev of 0, where the IOC
-        last saw something else (state file, so also across IOC restarts) means a power cycle. Not seen: one while the
-        count was 0 anyway. Uses only IE and IP, which the old code reads too."""
+    def _check_power_cycle(self, position, drive_count, letters, moving):
+        """First reading after a connect. Two signs, from what the IOC saved (state file, so also across restarts):
+        - the counts: a power cycle starts both again at 0 wherever the probe is; a lost network keeps them. The drive
+          count (IP) exactly 0, the encoder within mismatch_rev of 0, where the IOC last saw something else.
+        - the motor on at rest with no move under way, where the IOC had left it off, on a drive that powers up with
+          the motor on (PM 2 or 8). This one also works at count 0.
+        Uses IE, IP and RS; PM is read at set-up."""
         c = self.config
-        if drive_count != 0 or abs(position) > c.mismatch_rev * c.cm_per_turn:
-            return
-        target = self._move_target_cm  # a move to 0 that ended while the link was down is not a power cycle
-        expected = target if target is not None else self._rest_cm
-        if math.isnan(expected) or expected == 0:
-            return
-        self._configured = False  # set the drive up again (configure) at rest, as at the first connect
-        where = f"a move to {target:.3f} cm" if target is not None else f"{expected:.3f} cm"
-        self._lose_position(f"the counts are back at 0 after {where}: the drive was power-cycled")
+        target = self._move_target_cm  # a move under way (or one that ended while the link was down)
+        why = None
+        if drive_count == 0 and abs(position) <= c.mismatch_rev * c.cm_per_turn:
+            expected = target if target is not None else self._rest_cm  # a move to 0 is no power cycle
+            if not math.isnan(expected) and expected != 0:
+                where = f"a move to {target:.3f} cm" if target is not None else f"{expected:.3f} cm"
+                why = f"the counts are back at 0 after {where}"
+        if (why is None and "D" not in letters and not moving and target is None and self._rest_disabled
+                and self._power_up_enabled):
+            why = "the motor is on at rest where the IOC had left it off, as this drive powers up (PM)"
+        if why:
+            self._configured = False  # set the drive up again (configure) at rest, as at the first connect
+            self._lose_position(f"{why}: the drive was power-cycled")
+
+    def _read_power_up_mode(self):
+        """PM (Host Command Reference p202, read only, at rest): 2 and 8 power the drive up with the motor on, which
+        the IOC never leaves on at rest, so a motor found on after a reconnect tells a power cycle even at count 0."""
+        reply = self._call(self._drive.send_text, "PM")
+        try:
+            mode = int(reply.split("PM=", 1)[1].strip())
+        except (AttributeError, IndexError, ValueError):
+            mode = None
+        enabled = None if mode is None else mode in (2, 8)
+        if enabled != self._power_up_enabled:
+            log.info("motor %s: power-up mode PM %s: %s", self.config.probe, mode if mode is not None else f"unread ({reply!r})",
+                     {True: "motor on at power-up (a second power-cycle sign)", False: "motor off at power-up",
+                      None: "not known"}[enabled])
+            self._power_up_enabled = enabled
+            self._save_state()
 
     def _lose_position(self, why):
         self._pos_lost = True
@@ -670,7 +711,8 @@ class MotorModule(DiagnosticModule):
         state = {"steps_per_rev": self._steps_per_rev, "pos_lost": self._pos_lost, "zero_time": self._zero_time,
                  "zero_from": None if math.isnan(self._zero_from) else self._zero_from, "speed_rev_s": self._speed,
                  "rest_count_cm": None if math.isnan(self._rest_cm) else self._rest_cm,
-                 "move_target_cm": self._move_target_cm}
+                 "move_target_cm": self._move_target_cm, "power_up_enabled": self._power_up_enabled,
+                 "rest_disabled": self._rest_disabled}
         try:
             tmp = self._state_path.with_suffix(".tmp")
             tmp.write_text(json.dumps(state), encoding="utf-8")
@@ -700,9 +742,14 @@ class MotorModule(DiagnosticModule):
         position, drive_count = self._positions()
         self._moving = moving
         now = time.monotonic()
+        if alarm_code != self._last_alarm:
+            if alarm_code or self._last_alarm:  # any change, at rest too, so it can be found later
+                log.warning("motor %s: drive alarm %s (AL %04X) at %s cm, %s", c.probe, alarm_text(alarm_code) or "cleared",
+                            alarm_code, _cm(position), "moving" if moving else "at rest")
+            self._last_alarm = alarm_code
         if self._check_counts and not math.isnan(position):  # before anything below can take the counts as news
             self._check_counts = False
-            self._check_power_cycle(position, drive_count)
+            self._check_power_cycle(position, drive_count, letters, moving)
 
         move = self._move
         if move is not None:
@@ -720,8 +767,10 @@ class MotorModule(DiagnosticModule):
             position, drive_count = self._positions()
 
         if (not moving and move is None and not self._check_counts and not math.isnan(drive_count)
-                and (drive_count != self._rest_cm or self._move_target_cm is not None)):
-            self._rest_cm, self._move_target_cm = drive_count, None  # for the next connect's power-cycle check
+                and (drive_count != self._rest_cm or self._move_target_cm is not None
+                     or self._rest_disabled != ("D" in letters))):
+            # for the next connect's power-cycle check
+            self._rest_cm, self._move_target_cm, self._rest_disabled = drive_count, None, "D" in letters
             self._save_state()
 
         with self._lock:
@@ -782,7 +831,7 @@ class MotorModule(DiagnosticModule):
 
         target_cm = self._move.target_cm if self._move is not None else math.nan
         self._submit(Sample(time.time(), True, letters, position, drive_count, alarm_code, moving, mismatch, target_cm,
-                            stop_pending=self._stop_requested, slip=self._slip))
+                            stop_pending=self._stop_requested, slip=self._slip, pos_lost=self._pos_lost))
 
     def _status_letters(self):
         reply = self._call(lambda: self._drive.motor_status)
@@ -835,25 +884,25 @@ class MotorModule(DiagnosticModule):
 
     def _start_move(self, target, position):
         c, drive = self.config, self._drive
+        self._move_target_cm = target  # saved before ME: a motor on at the next connect is then not a power cycle
+        self._save_state()
         enabled = self._call(lambda: drive.enable)
         if enabled is False:
             raise DriveError("enable (ME) failed")
         self._call(setattr, drive, "motor_position", target)  # DI + FP
         now = time.monotonic()
         self._move = Move(target, started=now, progress_at=now, progress_cm=position)
-        self._move_target_cm = target
-        self._save_state()
         self._slip, self._slip_polls = False, 0
         self._rec["error"].set("")
-        log.info("motor %s: move %.3f -> %.3f cm", c.probe, position, target)
+        log.info("motor %s: move %s -> %.3f cm", c.probe, _cm(position), target)
 
     def _end_move(self, move, position, alarm_code):
         """The motor stands. A move that ended short with no reason (no STOP, limit, alarm, watchdog, lost
         connection) is sent again, as the old code did; otherwise the move is over. The Move still under way, or None."""
         c = self.config
         arrived = abs(position - move.target_cm) <= ARRIVED_CM
-        if (not arrived and not move.ending and not alarm_code and not move.outage and move.tries <= c.reissue_max
-                and not math.isnan(position)):
+        if (not arrived and not move.ending and not alarm_code and not move.outage and not self._slip
+                and move.tries <= c.reissue_max and not math.isnan(position)):
             log.info("motor %s: move to %.3f cm stood at %.4f cm; sending it again (%d of %d)", c.probe, move.target_cm,
                      position, move.tries, c.reissue_max)
             self._call(setattr, self._drive, "motor_position", move.target_cm)
@@ -865,20 +914,21 @@ class MotorModule(DiagnosticModule):
         self._move = None
         self._disable()
         if move.ending == "timed out":
-            self._error(f"move to {move.target_cm:.3f} cm passed {c.max_move_s:g} s at {position:.3f} cm; stopped")
+            self._error(f"move to {move.target_cm:.3f} cm passed {c.max_move_s:g} s at {_cm(position)} cm; stopped")
         elif move.ending == "stalled":
-            self._error(f"move to {move.target_cm:.3f} cm made no progress for {c.stall_s:g} s at {position:.3f} cm; stopped")
+            self._error(f"move to {move.target_cm:.3f} cm made no progress for {c.stall_s:g} s at {_cm(position)} cm; stopped")
         elif move.ending == "stopped by STOP":
-            log.info("motor %s: stopped at %.3f cm on the way to %.3f cm", c.probe, position, move.target_cm)
+            log.info("motor %s: stopped at %s cm on the way to %.3f cm", c.probe, _cm(position), move.target_cm)
         elif move.ending == "new destination":
             pass
         elif not arrived:
             why = (alarm_text(alarm_code) or ("the connection was lost during it" if move.outage else "")
+                   or ("the motor slipped (SLIP); not sent again, check where the probe is" if self._slip else "")
                    or f"still short after {move.tries} tries")
-            self._error(f"move to {move.target_cm:.3f} cm ended at {position:.3f} cm: {why}")
+            self._error(f"move to {move.target_cm:.3f} cm ended at {_cm(position)} cm: {why}")
         elif move.outage:
             self._rec["error"].set("")  # it arrived while the connection was down; nothing went wrong
-        log.info("motor %s: move to %.3f cm ended at %.3f cm%s", c.probe, move.target_cm, position,
+        log.info("motor %s: move to %.3f cm ended at %s cm%s", c.probe, move.target_cm, _cm(position),
                  f" ({move.ending})" if move.ending else "")
         return None
 
@@ -944,6 +994,11 @@ class MotorModule(DiagnosticModule):
         self._save_state()
         log.info("motor %s: Set zero at %.4f cm", self.config.probe, before)
         return position, drive_count
+
+
+def _cm(value):
+    """A position for a message, 3 decimals, never "-0.000"."""
+    return "nan" if math.isnan(value) else f"{round(value, 3) + 0.0:.3f}"
 
 
 def _finite(value, default):
