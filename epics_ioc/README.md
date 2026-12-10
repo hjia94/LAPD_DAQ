@@ -47,8 +47,8 @@ Written by clients (access file group `MOTOR`):
 
 | PV | |
 | --- | --- |
-| `VAL` | destination in cm; every write starts a move. Refused while the drive is not connected, or `POS_LOST` or `POS_MISMATCH` is set |
-| `STOP` | any write stops the motor at once, and cancels a destination not yet sent |
+| `VAL` | destination in cm; every write starts a move. Refused while the drive is not connected or not set up yet, or `POS_LOST` or `POS_MISMATCH` is set |
+| `STOP` | any write stops the motor at once, and cancels a destination not yet sent. Never refused: without a connection it waits (`STOP_PENDING`) and goes first when the drive answers |
 | `SET_ZERO` | write 1: the present position becomes 0 (encoder and drive count), and `POS_LOST` clears. Refused while the probe moves |
 | `CLEAR_ALARM` | write 1: clear the drive's alarm, e.g. after a limit switch |
 
@@ -56,11 +56,12 @@ Read only:
 
 | PV | |
 | --- | --- |
-| `RBV` | position in cm, from the encoder (EP) |
-| `DRIVE_RBV` | position in cm, from the drive's own step count (SP) |
+| `RBV` | position in cm, from the encoder (IE) |
+| `DRIVE_RBV` | position in cm, from the drive's own step count (IP) |
 | `DMOV` | 1 when no move is under way (set last in each update) |
 | `MOVN` | 1 while the motor moves |
-| `TARGET` | destination of the move under way; NaN with none |
+| `TARGET` | destination of the move under way; at rest the drive's own count |
+| `STOP_PENDING` | a STOP waits for the drive to answer (MAJOR) |
 | `POS_LOST` | the drive was power-cycled and its position count restarted at 0 (MAJOR). Moves are refused until Set zero |
 | `POS_MISMATCH` | encoder and drive count disagree by more than `mismatch_cm` at rest (MAJOR) |
 | `STATUS` | the drive's status letters (RS): A alarm, D disabled, F/M moving, P in position, R ready |
@@ -81,44 +82,54 @@ A refused write still completes over CA. `ERROR` says why it was refused, and th
 
 - The IOC is the drive's only client. It holds one TCP connection to the drive (`Motor_Control(keep_open=True)`), and
   every program that wants the motor connects to the IOC over EPICS instead. While the IOC runs, don't run a script
-  that talks to the drive directly: its commands would mix with the IOC's.
-- One worker thread makes every call to the drive. It reads status, position and alarm every `poll_s` (0.2 s).
-- A move enables the motor, sends the destination, waits until it stands, then disables it again, as the old
-  45-degree code did (`disable_after_move`).
+  that talks to the drive directly: the drive accepts a second connection and then sends replies to the wrong client.
+- One worker thread makes every call to the drive. Every `poll_s` (0.2 s) it reads status (RS), encoder (IE), drive
+  count (IP) and, with an alarm, the alarm code (AL). These are the drive's immediate commands: they answer while the
+  motor moves. The others (EP, SP, VE, ER, ...) are queued by the drive during a move and answered with `*`, so the
+  IOC sends them only while the motor stands.
+- A move is the old 45-degree sequence (`position_manager.move_45deg_probes`): enable, send the destination, follow it
+  until it stands, compare the position with the destination (to 0.005 cm, the old `round(position, 2)` check), send it
+  again up to `reissue_max` (3) times if it stood short for no reason, then disable (`disable_after_move`). It is never
+  sent again after a STOP, a limit switch, an alarm, the watchdog or a lost connection.
 - A new `VAL` while moving: STOP, wait until it stands, then move to the new destination. The motor page asks before
   sending one.
-- A move is never sent twice. A lost connection ends the move with the reason in `ERROR`, and nothing is resent after
-  the reconnect. The drive itself finishes a move it already has.
-- Watchdog: a move that takes longer than distance / speed x `move_time_factor` + `move_margin_s` is stopped.
+- STOP goes first in every cycle and stays pending until the drive has answered it. If the drive is not answering,
+  `STOP_PENDING` shows it, and it goes out first when the drive is back.
+- Watchdog: a move that takes longer than distance / speed x `move_time_factor` + `move_margin_s` is stopped. The
+  clock keeps running through a lost connection: past the limit a STOP is pending.
+- A lost connection does not end the move. The drive finishes or stops it on its own; the IOC reconnects (every 1 s
+  while a move or a STOP is pending), follows the move again, and disables the motor once it stands. Nothing is resent.
 - No soft limits. The hardware limit switches stop the motor (`stop_switch_mode`, DL).
-- At start the IOC only reads: no enable, no move, no zeroing. `Motor_Control`'s own start-up sends what it always
-  sends: decimal replies (IFD), equal encoder and motor resolution (ER/EG), the stop switch mode (DL), and an alarm
-  clear when the alarm is not a limit switch. The IOC then sets the speed (VE).
-- At IOC exit a move under way is stopped.
-- A power-cycled drive forgets its position: its count starts again at 0 wherever the probe is. At every connect
-  (IOC start and every reconnect) the IOC reads the drive's speed (VE) before setting it. The power-up value
-  (`power_on_speed_rev_s`, 10 rev/s) means the drive was power-cycled: `POS_LOST` is set and moves are refused until
-  someone checks where the probe is and presses Set zero. A drive that lost only its network keeps its position.
-- If the network goes while the probe moves, the drive finishes that move on its own; the IOC can't stop it until
-  the link is back.
+- At every connect the IOC sends only RS and IFD (decimal replies); the connect fails if either fails. The rest waits
+  until the motor stands. The first time in this IOC, and after a power cycle, `Motor_Control.configure()` runs (equal
+  encoder and motor resolution ER/EG, the stop switch mode DL) without its alarm clear; otherwise the IOC only reads
+  ER/EG. VE is written when it is not `speed_rev_s`. No connect clears an alarm: that is Clear alarm's job.
+- At start the IOC does not enable, move or zero the motor. At IOC exit a move under way is stopped.
+- A power-cycled drive forgets its position: its count starts again at 0 wherever the probe is. The IOC reads the
+  drive's speed (VE) at rest before setting it. The power-up value (`power_on_speed_rev_s`, 10 rev/s) means the drive
+  was power-cycled: `POS_LOST` is set and moves are refused until someone checks where the probe is and presses Set
+  zero. `POS_LOST` is saved in `state_dir`, so an IOC restart keeps it. A drive that lost only its network keeps its
+  position.
 
 ### The drive connection
 
 `Motor_Control`'s default opens a new connection for every command, and retries a refused or timed-out connect without
-end. Fine for a script, not for a program that polls all day (about 15 connections a second). Its `keep_open=True`
-mode, used only by this IOC, keeps one connection open:
+end. Fine for a script, not for a program that polls all day. Its `keep_open=True` mode, used only by this IOC, keeps
+one connection open:
 
 - every connect and every reply is bounded by `timeout_s`;
-- any failure closes the connection and raises; there is no retry inside the driver. The IOC then reports
-  `CONNECTED` 0 and reconnects every 1, 2, 5, then 10 s;
+- any failure closes the connection and raises; there is no retry inside the driver. A late reply to a command that
+  timed out can't be taken for the next one's;
+- every reply must answer its command (`IP=` for IP, or the `%`/`*` acknowledgement, or `?` refusal); anything else
+  is a failure, and nothing is done with it;
 - every reply is read, also for commands sent with `receive=False`, so replies never get out of step.
 
 Every other script keeps the default and works as before.
 
-If a call still hangs, after 3 x `timeout_s` `CONNECTED` goes to 0 and new commands are refused. A STOP waits for that
-call to end.
+If a call still hangs, after 3 x `timeout_s` `CONNECTED` goes to 0 and new commands are refused.
 
 ## Tests
 
 `tests/test_motor_ioc.py` (the IOC against the fake drive) and `tests/test_motor_control_keep_open.py` (the driver's
-two connection modes) are described in docs/tests.md. Nothing here has run against a real drive yet.
+two connection modes) are described in docs/tests.md. They only show that nothing broke: the fake drive is not
+the real one. What counts is the P29 drive.

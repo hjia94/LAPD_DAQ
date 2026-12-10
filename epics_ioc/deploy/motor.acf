@@ -3,11 +3,14 @@
 # written, and only from the hosts in HAG MOTOR_WRITERS; every other record is writable by no one.
 #
 # List the machines whose programs may move the probe: the IOC machine itself (its motor page writes from there) and,
-# if wanted, the machine that runs the acquisition scripts. A host is matched by the name its client reports
-# (CA) or by its address; this guards against mistakes, not against someone who means harm.
+# if wanted, the machine that runs the acquisition scripts. List each one TWICE, by name and by IP address: a CA
+# client is matched by the host name it reports, a PVA client by its IP address. This guards against mistakes, not
+# against someone who means harm.
 HAG(MOTOR_WRITERS) {
 	"localhost",
-	"motor-ioc"
+	"127.0.0.1",
+	"motor-ioc",
+	"<motor-ioc IP address>"
 }
 
 ASG(DEFAULT) {

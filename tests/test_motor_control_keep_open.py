@@ -51,7 +51,8 @@ class MotorControlTests(unittest.TestCase):
             self.assertIn("RS=", mc.motor_status)
         mc.clear_alarm  # sent with receive=False: its reply is still read
         self.assertIn("RS=", mc.motor_status)  # ... so this is RS's reply, not AR's
-        self.assertEqual(mc.send_text("EP")[:5], "\x00\x07EP=")
+        self.assertEqual(mc.send_text("EP"), "\x00\x07*\r")  # buffered: queued while the motor moves
+        self.assertEqual(mc.send_text("IE")[:5], "\x00\x07IE=")  # immediate: answered while it moves
         self.assertEqual(self.drive.connections, 1)
         self.assertEqual(self.drive.stop_switch_mode, "2")
         mc.close()
@@ -81,6 +82,19 @@ class MotorControlTests(unittest.TestCase):
         self.assertIsNone(mc._sock)
         self.drive.stall = False
         self.assertIn("RS=", mc.motor_status)
+
+    def test_keep_open_refuses_a_reply_to_another_command(self):
+        mc = self.make(keep_open=True)
+        original = self.drive.execute
+        self.drive.execute = lambda command: "RS=R" if command == "SP" else original(command)  # a misrouted reply
+        with self.assertRaisesRegex(ConnectionError, "does not answer 'SP'"):
+            mc.send_text("SP")
+        self.assertIsNone(mc._sock)
+
+    def test_keep_open_connect_fails_when_the_first_status_times_out(self):
+        self.drive.stall = True
+        with self.assertRaises(TimeoutError):
+            self.make(keep_open=True, timeout_s=0.5, setup=False)
 
 
 if __name__ == "__main__":

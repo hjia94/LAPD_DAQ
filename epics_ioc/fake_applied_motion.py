@@ -4,6 +4,10 @@ It answers the eSCL commands motion/Motor_Control_1D.py sends, framed the way th
 b"\\x00\\x07" + command + b"\\r" in, the same header + reply + b"\\r" out. One command per connection (the driver's
 default) and a connection kept open for every command (its keep_open mode) both work; `connections` counts them.
 
+Immediate commands (RS, IE, IP, AL, IV, ST, SK, IF, AR) are answered at once. The others are buffered: while a move
+runs the real drive queues them and answers '*'; this fake answers '*' and drops them (a client must not send them
+then).
+
 Motion is simulated in time: a feed (FP) moves the position at VE rev/s until it reaches the target, a limit
 switch, or a stop (ST). A limit switch stops the move and raises the alarm bit the drive reports for it
 (AL 0002 CCW, 0004 CW: Applied Motion Host Command Reference). Positive steps are the CW direction here.
@@ -24,6 +28,7 @@ STEPS_PER_REV = 20000
 ALARM_CCW_LIMIT = 0x0002
 ALARM_CW_LIMIT = 0x0004
 ALARM_NO_MOVE = 0x1000  # a feed while the motor is disabled
+IMMEDIATE = {"RS", "IE", "IP", "AL", "IV", "ST", "SK", "IF", "AR"}
 POWER_ON_VELOCITY = 10.0  # VE after power-up (the old 45-degree code's hint, Motor_Control_1D.py)
 
 
@@ -216,6 +221,9 @@ class FakeDrive:
         name, arg = command[:2].upper(), command[2:]
         with self._lock:
             position = self._now_position()
+            moving = self._target is not None
+        if moving and name not in IMMEDIATE:
+            return "*"
         if name == "RS":
             return "RS=" + self.status_letters()
         if name == "EP":
