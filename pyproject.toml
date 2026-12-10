@@ -104,6 +104,7 @@ include-package-data = true
 include = [
     "acquisition*",
     "drivers*",
+    "epics_ioc*",
     "lapd_daq*",
     "motion*",
     "pi_gpio*",

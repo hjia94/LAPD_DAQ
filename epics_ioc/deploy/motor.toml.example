@@ -1,0 +1,34 @@
+# The motor IOC of one probe drive. Copy to /etc/diag-ioc/motor.toml on the IOC machine and replace every <...>
+# placeholder: the IOC refuses to start while one is left, and names its key. The filled-in file holds this machine's
+# addresses and is never committed. Relative paths are relative to this file.
+# Run: python -m diag_ioc --config /etc/diag-ioc/motor.toml, with the LAPD_DAQ checkout on PYTHONPATH.
+
+[ioc]
+name = "LAPD:PROBE:P29:WEST45:IOC"  # devIocStats prefix: LAPD:PROBE:P29:WEST45:IOC:HEARTBEAT, ...
+db_dir = "/var/lib/diag-ioc"        # motor.db (every PV) is written here at each start
+acf = "motor.acf"                   # who may write; copy it from this directory and list the writing hosts in it
+
+[[module]]
+name = "motor"
+factory = "epics_ioc.motor_ioc:MotorModule"
+prefix = "LAPD:PROBE:P29:WEST45"    # placeholder naming: LAPD:PROBE:<port>:<side>
+stale_seconds = 3                   # STAT:STALE after this long without a reading from the drive
+timing_log = false                  # no log line per reading: 5 a second is 432,000 lines a day
+
+[module.options]
+probe = "P29"
+side = "WEST45"
+address = "<P29 drive address>"     # IP address of the drive on the internal network
+# port = 7776                       # the drive's eSCL TCP port
+cm_per_turn = 0.127                 # P29's screw (the other 45-degree drives: 0.254)
+stop_switch_mode = 2                # DL2: limit switches energized closed, as the old 45-degree code set it
+speed_rev_s = 4                     # VE, set at rest when the drive has another (4 rev/s x 0.127 cm = 0.508 cm/s)
+state_dir = "/var/lib/diag-ioc/motor"   # Motor_Control's address cache file and the IOC's state (POS_LOST)
+# poll_s = 0.2                      # status and position read every 0.2 s
+# timeout_s = 2.0                   # wait for each connect and reply
+# stall_s = 10.0                    # watchdog: no encoder progress this long, then STOP (motor_recovery.py)
+# max_move_s = 300.0                # any move stopped after this (Motor_Control.py's 5 min)
+# mismatch_rev = 0.01               # encoder vs drive count at rest, above this: POS_MISMATCH warning
+# reissue_max = 3                   # a move that stood short for no reason is sent again (move_45deg_probes)
+# disable_after_move = true         # motor current off after every move, as the old 45-degree code did
+# power_on_speed_rev_s = 10.0       # VE right after power-up: seen at a connect, the position is lost (POS_LOST)
