@@ -213,7 +213,7 @@ function render() {
   const banners = [];
   if (linked && num(pv, "STOP_PENDING") === 1) banners.push(["", "STOP pending: the drive is not answering. The STOP goes out the moment it does."]);
   if (posLost) banners.push(["", "The drive was power-cycled and has lost its position. Check where the probe is, then Set zero."]);
-  if (mismatch) banners.push(["", "Encoder and drive count disagree. Check the drive, then Set zero."]);
+  if (mismatch) banners.push(["warn", "Encoder and drive count disagree. Moves still work; check the drive when you can."]);
   if (num(pv, "STAT:STALE") === 1 && connected) banners.push(["warn", "No fresh reading from the drive."]);
   $("banners").replaceChildren(...banners.map(([cls, text]) => {
     const el = document.createElement("div");
@@ -224,7 +224,7 @@ function render() {
 
   const live = socket && socket.readyState === WebSocket.OPEN;
   $("stop").disabled = !live || !linked;
-  const canMove = live && connected && !posLost && !mismatch;
+  const canMove = live && connected && !posLost;
   for (const id of ["go", "jogUp", "jogDown"]) $(id).disabled = !canMove;
   $("zero").disabled = !(live && connected) || moving;
   $("clear").classList.toggle("hidden", !(alarm || limCw || limCcw));

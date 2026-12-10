@@ -155,7 +155,8 @@ If a call still hangs, after 3 x `timeout_s` `CONNECTED` goes to 0 and new comma
   another command.
 - A move sent while the probe moves asks first: "The probe is moving to X cm. Change its destination to Y cm?".
 - Set zero asks first and is refused while the probe moves. Clear alarm shows only when there is an alarm.
-- Moves are off while the position is lost (power cycle) or encoder and drive disagree, until Set zero.
+- Moves are off while the position is lost (power cycle), until Set zero. Encoder and drive count disagreeing is a
+  warning only.
 - A STOP sent while the drive is not answering shows "STOP pending" on every page until it has gone out.
 - At most 20 pages, 3 per address, as on the interferometer page.
 
