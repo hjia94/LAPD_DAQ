@@ -13,6 +13,7 @@ PVA). It is the same host the interferometer and pressure IOCs use. This folder 
 | `fake_applied_motion.py` | A fake drive on a TCP port, for tests and for trying the IOC without hardware |
 | `deploy/motor.toml.example` | IOC config, with the P29 (WEST45) drive filled in except its address |
 | `deploy/motor.acf` | Access security: what may be written, and from which hosts |
+| `deploy/systemd/`, `deploy/nginx/` | The IOC and the page as services, the page behind nginx (Run as services) |
 
 ## Install
 
@@ -50,6 +51,52 @@ MPLBACKEND=Agg ~/motor-venv/bin/python -m epics_ioc.motor_web --config /etc/diag
 It serves `127.0.0.1:8082` (`MOTOR_WEB_HOST`, `MOTOR_WEB_PORT`); the lab reaches it through nginx, which must pass the
 `Host` header on (the page refuses a WebSocket whose `Origin` is another site). The page's host must be in the IOC's
 access file, as every writer.
+
+## Run as services
+
+On the motor VM the IOC and the page run under systemd, started at boot, and nginx serves the page at
+`http://<Windows PC address>/diagnostic/probes/`, as the interferometer page is served at `/diagnostic/interferometer/`.
+
+| File | Installed as |
+| --- | --- |
+| `deploy/systemd/motor-ioc.service` | `/etc/systemd/system/motor-ioc.service` |
+| `deploy/systemd/motor-web.service` | `/etc/systemd/system/motor-web.service` |
+| `deploy/nginx/diagnostic.nginx.example` | `/etc/nginx/sites-available/diagnostic`, with the VM's NAT address filled in |
+| `deploy/nginx/nginx.site.conf` | `/etc/systemd/system/nginx.service.d/site.conf` |
+
+The filled-in copies (`motor.toml`, `motor.acf`, the nginx site) stay on the VM and are never committed.
+
+As root on the VM:
+
+```
+useradd --system --home-dir /var/lib/diag-ioc --no-create-home --shell /usr/sbin/nologin diag-ioc   # if not there yet
+git clone https://github.com/hjia94/LAPD_DAQ.git /opt/LAPD_DAQ    # root-owned; the services only read it
+python3 -m venv /opt/LAPD_DAQ/.venv
+/opt/LAPD_DAQ/.venv/bin/pip install "<bapsf_epics_core checkout>[ioc,clients]" -c <bapsf_epics_core checkout>/constraints.txt
+/opt/LAPD_DAQ/.venv/bin/pip install -e "/opt/LAPD_DAQ[motor-web]"
+install -d /etc/diag-ioc                         # motor.toml and motor.acf as in Run; state_dir under /var/lib/diag-ioc
+cp /opt/LAPD_DAQ/epics_ioc/deploy/systemd/motor-*.service /etc/systemd/system/
+systemctl daemon-reload && systemctl enable --now motor-ioc motor-web
+
+systemctl mask nginx                             # before apt, so Debian's default site never starts on 0.0.0.0:80
+apt install nginx && dpkg -l nginx               # the state must read ii
+rm /etc/nginx/sites-enabled/default
+install -m 0644 <the VM's copy of diagnostic.nginx.example> /etc/nginx/sites-available/diagnostic
+ln -s /etc/nginx/sites-available/diagnostic /etc/nginx/sites-enabled/diagnostic
+install -D -m 0644 /opt/LAPD_DAQ/epics_ioc/deploy/nginx/nginx.site.conf /etc/systemd/system/nginx.service.d/site.conf
+nginx -t
+systemctl unmask nginx && systemctl daemon-reload && systemctl enable --now nginx
+```
+
+- bapsf_epics_core is installed from its checkout without `-e`: the services cannot read home directories.
+- Only one IOC may talk to the drive. Stop an IOC started by hand before `motor-ioc` starts, and copy its `state_dir`
+  files into the new `state_dir` (owned by diag-ioc) so the saved position state carries over.
+- The page listens on 127.0.0.1 only: no `MOTOR_WEB_HOST` anywhere. nginx listens on the VM's NAT address only, never
+  on the drive network.
+- On Windows, a VirtualBox NAT port forward sends the PC's port 80 to the VM's port 80, and a Windows firewall rule
+  lets the viewers in. Any outside port works: nginx passes the browser's `Host`, port included (`$http_host`), and
+  the page compares it with the WebSocket's `Origin`.
+- Logs: `journalctl -u motor-ioc`, `journalctl -u motor-web`.
 
 ## Motor PVs
 
