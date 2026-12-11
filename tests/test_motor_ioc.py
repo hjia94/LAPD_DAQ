@@ -299,19 +299,44 @@ max_speed_rev_s = 15
         self.assertEqual(self.sent("FP"), [])
         self.assertIn("VAL: refused", self.get("ERROR", as_string=True))  # anything newer than the loss stays
 
-    def test_a_power_cycle_loses_the_position_until_set_zero(self):
+    def saved(self, key, value, tol=None):
+        state = Path(self.state) / "P29_WEST45_state.json"
+
+        def check():
+            saved = json.loads(state.read_text()).get(key) if state.exists() else None
+            return saved == value if tol is None or saved is None else abs(saved - value) <= tol
+        wait_for(check, 10, f"{key} = {value} saved")
+
+    def test_a_power_cycle_at_rest_is_restored(self):
         self.drive.place(5.0)
         self.wait_value("RBV", 5.0, tol=1e-3)
+        self.saved("rest_count_cm", 5.0, tol=1e-3)
+        self.drive.power_cycle()
+        self.drive.alarm = 0x0040  # came back with an alarm that is not a limit switch
+        self.wait_value("RECONNECTS", 1, timeout=20)
+        self.wait_value("POWER_CYCLED", 1, timeout=10)
+        self.assertAlmostEqual(self.get("RBV"), 5.0, places=3)  # written back
+        self.assertAlmostEqual(self.get("RESTORED"), 5.0, places=3)
         self.assertEqual(self.get("POS_LOST"), 0)
+        self.wait_value("ALARM_CODE", 0)  # cleared
+        self.assertEqual(self.drive.velocity, 4.0)  # speed set again
+        self.move(6.0)  # moves work at once
+        self.wait_value("DMOV", 1)
+        self.assertAlmostEqual(self.get("RBV"), 6.0, places=3)
+        self.assertTrue(self.put("SET_ZERO", 1))
+        self.wait_value("POWER_CYCLED", 0)  # the note goes with Set zero
+
+    def test_a_power_cycle_during_a_move_loses_the_position_until_set_zero(self):
+        self.move(25.0)
+        self.wait_value("MOVN", 1, timeout=5)
         self.drive.power_cycle()
         self.wait_value("RECONNECTS", 1, timeout=20)
         self.wait_value("POS_LOST", 1, timeout=5)
-        self.assertEqual(self.get("RBV"), 0)
+        self.assertEqual(self.get("POWER_CYCLED"), 0)
         self.assertEqual(read_pv(f"{P}:RBV")["severity"], 3)  # INVALID: a count since the power cycle
-        self.assertIn("position lost", self.get("ERROR", as_string=True))
-        self.assertEqual(self.drive.velocity, 4.0)  # set again after the check
+        self.assertIn("during the move", self.get("ERROR", as_string=True))
         self.refused("VAL", 1.0, "POS_LOST")
-        self.assertEqual(self.sent("FP"), [])
+        self.wait_value("DMOV", 1)
         self.assertTrue(self.put("SET_ZERO", 1))
         self.wait_value("POS_LOST", 0)
         self.move(1.0)
@@ -335,15 +360,16 @@ max_speed_rev_s = 15
         self.wait_value("DMOV", 1)
         self.assertEqual(self.drive.velocity, 2.5)
 
-    def test_a_power_cycle_at_count_0_is_told_by_the_motor_on(self):
-        state = Path(self.state) / "P29_WEST45_state.json"
-        wait_for(lambda: state.exists() and json.loads(state.read_text()).get("rest_disabled") is True
-                 and json.loads(state.read_text()).get("power_up_enabled") is True, 10, "rest and PM saved")
+    def test_a_power_cycle_at_count_0_is_told_by_the_motor_on_and_a_pressed_limit_stays(self):
+        self.saved("rest_disabled", True)
+        self.saved("power_up_enabled", True)
         self.assertEqual(self.get("DRIVE_RBV"), 0)
         self.drive.power_cycle()  # PM 2: comes back with the motor on, counts 0 as before
+        self.drive.alarm = 0x0002  # CCW limit switch pressed
         self.wait_value("RECONNECTS", 1, timeout=20)
-        self.wait_value("POS_LOST", 1, timeout=5)
-        self.assertIn("motor is on at rest", self.get("ERROR", as_string=True))
+        self.wait_value("POWER_CYCLED", 1, timeout=10)
+        self.assertEqual(self.get("POS_LOST"), 0)
+        self.assertEqual(self.get("ALARM_CODE"), 2)  # a pressed limit switch is not cleared
         self.wait_value("ENABLED", 0, timeout=10)  # and switched off
 
     def test_a_motor_found_enabled_at_rest_is_disabled(self):
@@ -403,13 +429,15 @@ for _name in [n for n in vars(IocTests) if n.startswith("test_")]:
 
 
 class PoweredUpAtStartTests(IocTests):
-    """Counts at 0 where the IOC's state file says the drive stood elsewhere: power-cycled while the IOC was down."""
+    """Counts at 0 where the IOC's state file says the drive stood elsewhere: power-cycled while the IOC was down,
+    restored at start."""
     drive_kwargs = dict(speed_scale=FAST)  # counts 0: just powered up
-    saved_state = {"steps_per_rev": 20000, "rest_count_cm": 5.0}
+    saved_state = {"steps_per_rev": 20000, "rest_count_cm": 5.0, "rest_encoder_cm": 5.0}
 
-    def test_position_lost_at_start(self):
-        self.assertEqual(self.get("POS_LOST"), 1)
-        self.refused("VAL", 1.0, "POS_LOST")
+    def test_restored_at_start(self):
+        self.wait_value("POWER_CYCLED", 1)
+        self.assertAlmostEqual(self.get("RBV"), 5.0, places=3)
+        self.assertEqual(self.get("POS_LOST"), 0)
 
 
 for _name in [n for n in vars(IocTests) if n.startswith("test_")]:

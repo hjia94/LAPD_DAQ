@@ -130,7 +130,8 @@
 const $ = id => document.getElementById(id);
 const STORE = "motor_web.drive";
 let info = null, drive = null, socket = null, latest = null, nextId = 1, note = null;  // note: this page's own message
-let slipClosed = false;  // this page closed the SLIP warning; it shows again at the next slip
+let slipClosed = false;
+let powerCycleClosed = 0;  // POWER_CYCLE_TIME of the note this page closed; a later power cycle shows again  // this page closed the SLIP warning; it shows again at the next slip
 const pending = new Map();  // command id -> {what}
 
 function ask(text) {
@@ -236,7 +237,15 @@ function render() {
 
   const banners = [];
   if (linked && num(pv, "STOP_PENDING") === 1) banners.push(["", "STOP pending: the drive is not answering. The STOP goes out the moment it does."]);
-  if (posLost) banners.push(["", "The drive was power-cycled and has lost its position. Check where the probe is, then Set zero."]);
+  const cycledAt = num(pv, "POWER_CYCLE_TIME");
+  if (num(pv, "POWER_CYCLED") === 1 && cycledAt && cycledAt !== powerCycleClosed) {
+    banners.push(["warn", `The drive was power-cycled (${clock(cycledAt)}). The IOC wrote back its last position at rest, ` +
+      `${fmt(num(pv, "RESTORED"))} cm, and cleared its alarm (a pressed limit switch stays). If the probe may have ` +
+      "moved while the drive was off, check where it is and Set zero; otherwise carry on.",
+      () => { powerCycleClosed = cycledAt; render(); }]);
+  }
+  if (posLost) banners.push(["", "The position is lost (the drive was power-cycled during a move, or its position could not be written back). " +
+    "Check where the probe is, then Set zero. The message below says why."]);
   const speed = num(pv, "SPEED"), speedDefault = num(pv, "SPEED_DEFAULT");
   const offDefault = speed !== null && speedDefault !== null && Math.abs(speed - speedDefault) > 0.005;
   const apart = Math.abs((num(pv, "DRIVE_RBV") ?? 0) - (num(pv, "RBV") ?? 0));

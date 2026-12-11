@@ -76,7 +76,8 @@ Read only:
 | `MOVN` | 1 while the motor moves |
 | `TARGET` | destination of the move under way; at rest the drive's own count |
 | `STOP_PENDING` | a STOP waits for the drive to answer (MAJOR) |
-| `POS_LOST` | the drive was power-cycled and its position count restarted at 0 (MAJOR). Moves are refused until Set zero |
+| `POS_LOST` | the position is not known (MAJOR): the drive was power-cycled during a move, or its position could not be written back, or it was lost before this IOC started. Moves are refused until Set zero |
+| `POWER_CYCLED`, `POWER_CYCLE_TIME`, `RESTORED` | the drive was power-cycled at rest and the IOC wrote back its last position (`RESTORED`, cm) at `POWER_CYCLE_TIME` (epoch s). MINOR, a note: moves work; cleared by Set zero |
 | `POS_MISMATCH` | encoder and drive count disagree by more than `mismatch_rev` (0.01 rev) at rest: a warning (MINOR), as `acquisition/motor_recovery.py` warns; moves are still allowed |
 | `STATUS` | the drive's status letters (RS): A alarm, D disabled, F/M moving, P in position, R ready |
 | `ENABLED` | motor current on |
@@ -128,7 +129,7 @@ stays until the move ends (cleared if it arrived) or the next move; a STOP that 
   until the motor stands. The first time in this IOC, and after a power cycle, `Motor_Control.configure()` runs (equal
   encoder and motor resolution ER/EG, the stop switch mode DL) without its alarm clear; otherwise the IOC only reads
   ER/EG. VE is written when it is not the speed in use (`SPEED_SET`'s last value, else `speed_rev_s`). No connect
-  clears an alarm: that is Clear alarm's job.
+  clears an alarm (that is Clear alarm's job), except the restore after a power cycle at rest, below.
 - At start the IOC does not enable, move or zero the motor (it disables one found enabled). At IOC exit a move under
   way is stopped.
 - The motor is always off at rest: no holding current, so less motor noise during data acquisition. Every move ends
@@ -143,9 +144,18 @@ stays until the move ends (cleared if it arrived) or the next move; a STOP that 
   - the motor on at rest with no move under way where the IOC had left it off, on a drive that powers up with the
     motor on. The IOC reads the drive's power-up mode (PM, Host Command Reference p202, read only) at every set-up:
     2 or 8 power up with the motor on (P29 does). This sign also works at count 0 (parked at 0, just after Set zero).
-  Either sets `POS_LOST`, and moves are refused until someone checks where the probe is and presses Set zero. While
-  it is set, `RBV`, `DRIVE_RBV` and `TARGET` are INVALID: the number is a count since the power cycle, not where the
-  probe is. `POS_LOST` is saved too, so an IOC restart keeps it. The old hint "VE back at 10 rev/s" was dropped
+- A power cycle found when the drive had been at rest (J 12-10) is undone at set-up, so moves work again at once:
+  - after the resolution check (ER = EG, `configure()`), the encoder and drive count saved at rest are written back
+    (EP, then SP, each read back), as Set zero writes 0;
+  - the drive's alarm is cleared (AR), unless it is a limit switch: right after power-up that means the switch is
+    pressed, and it stays;
+  - `POWER_CYCLED`, `POWER_CYCLE_TIME` and `RESTORED` tell the page, which shows a note naming the time and the
+    restored position. A probe moved by hand while the drive was off cannot be seen: the note says to check it and Set
+    zero if it may have moved. Each page can close the note; Set zero clears it.
+- A power cycle during a move (the destination saved, where the probe stopped unknown), a write-back whose read-back
+  does not match, or a position already lost: `POS_LOST`, and moves are refused until someone checks where the probe
+  is and presses Set zero. While it is set, `RBV`, `DRIVE_RBV` and `TARGET` are INVALID: the number is a count since
+  the power cycle, not where the probe is. `POS_LOST` is saved too, so an IOC restart keeps it. The old hint "VE back at 10 rev/s" was dropped
   because VE is saved in the drive (manual p264) and its power-up value is whatever was last saved.
 - The IOC log has a line for every change of the drive's alarm (at rest too, e.g. a limit switch input that trips
   while nothing moves), the resolution check at every set-up (ER = EG, and whether `configure()` ran), and the
@@ -202,7 +212,8 @@ If a call still hangs, after 3 x `timeout_s` `CONNECTED` goes to 0 and new comma
   is lost the number is grey and says it is not where the probe is.
 - A slip during a move shows a warning the page can close; the move goes on, and STOP is the person's call. The
   encoder/drive mismatch warning at rest names the speed when it is not the default.
-- Moves are off while the position is lost (power cycle), until Set zero. Encoder and drive count disagreeing is a
+- After a power cycle at rest: a note with the time and the position written back, closable; moves work.
+- Moves are off while the position is lost (power cycle during a move), until Set zero. Encoder and drive count disagreeing is a
   warning only.
 - A STOP sent while the drive is not answering shows "STOP pending" on every page until it has gone out.
 - At most 20 pages, 3 per address, as on the interferometer page.

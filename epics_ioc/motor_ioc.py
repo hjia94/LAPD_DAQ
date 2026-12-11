@@ -24,8 +24,10 @@ One worker thread owns the drive and its connection and makes every call to it, 
 - after a connect the drive is set up only once the motor stands: the first time in this IOC, and after a power cycle,
   Motor_Control's configure() (equal resolutions, DL) without its alarm clear; otherwise reads only. VE is written
   when it is not the speed in use. Nothing at connect clears an alarm: that is Clear alarm's job;
-- a power cycle is told by the counts: the first reading after a connect finds the drive count at exactly 0 (encoder
-  near 0) where the IOC last saw something else (kept in the state file) -> POS_LOST.
+- a power cycle is told at the first reading after a connect: the counts back at 0 where the IOC last saw something
+  else, or the motor on at rest where the IOC had left it off (drive power-up mode PM 2/8). At rest it is restored at
+  set-up (the saved position written back, the alarm cleared unless a limit switch, POWER_CYCLED for the page);
+  during a move, or if the write-back fails, POS_LOST until Set zero.
 At start the IOC does not move, enable or zero the motor (an enabled motor at rest is disabled).
 
 There are no soft limits: the drive's hardware limit switches stop it (stop_switch_mode, DL).
@@ -223,6 +225,9 @@ class MotorModule(DiagnosticModule):
         self._speed = self.config.speed_rev_s  # rev/s in use: the config's, or the last SPEED_SET (state file)
         self._speed_requested = None
         self._rest_cm = math.nan  # the drive count (IP) last seen at rest; NaN: never (state file)
+        self._rest_encoder_cm = math.nan  # the encoder (IE) then
+        self._restore = None  # (encoder cm, drive cm, why): a power cycle at rest, written back at set-up
+        self._power_cycle_time, self._restored_cm = 0.0, math.nan  # the last restore (state file); 0: none
         self._move_target_cm = None  # destination of the move under way, kept for a restart (state file)
         self._disable_sent = -math.inf  # time.monotonic() of the last MD
         self._power_up_enabled = None  # the drive powers up with the motor on (PM 2 or 8); None: not known
@@ -276,6 +281,10 @@ class MotorModule(DiagnosticModule):
         r["drive_rbv"] = builder.aIn("DRIVE_RBV", EGU="cm", PREC=3, DESC="position, the drive's own count")
         r["pos_lost"] = builder.boolIn("POS_LOST", ZNAM="ok", ONAM="lost", OSV="MAJOR",
                                        DESC="drive power-cycled; Set zero first")
+        r["power_cycled"] = builder.boolIn("POWER_CYCLED", ZNAM="no", ONAM="restored", OSV="MINOR",
+                                           DESC="power-cycled at rest, position restored")
+        r["power_cycle_time"] = builder.aIn("POWER_CYCLE_TIME", EGU="s", PREC=0, DESC="epoch s of that; 0: none")
+        r["restored"] = builder.aIn("RESTORED", EGU="cm", PREC=3, DESC="position written back then")
         r["mismatch"] = builder.boolIn("POS_MISMATCH", ZNAM="ok", ONAM="mismatch", OSV="MINOR",
                                        DESC="encoder and drive count disagree")
         r["slip"] = builder.boolIn("SLIP", ZNAM="ok", ONAM="slip", OSV="MINOR",
@@ -467,6 +476,10 @@ class MotorModule(DiagnosticModule):
         self._zero_time = _finite(state.get("zero_time"), 0.0)  # the last Set zero, kept across IOC restarts
         self._zero_from = _finite(state.get("zero_from"), math.nan)
         self._rest_cm = _finite(state.get("rest_count_cm"), math.nan)
+        self._rest_encoder_cm = _finite(state.get("rest_encoder_cm"), math.nan)
+        self._power_cycle_time = _finite(state.get("power_cycle_time"), 0.0)
+        self._restored_cm = _finite(state.get("restored_cm"), math.nan)
+        self._show_power_cycle()
         self._move_target_cm = _finite(state.get("move_target_cm"), None)
         self._power_up_enabled = state.get("power_up_enabled") if type(state.get("power_up_enabled")) is bool else None
         self._rest_disabled = state.get("rest_disabled") if type(state.get("rest_disabled")) is bool else None
@@ -600,6 +613,9 @@ class MotorModule(DiagnosticModule):
             raise DriveError("encoder and motor resolution (ER, EG) differ and could not be made equal")
         log.info("motor %s: resolution ER = EG = %d steps/rev (%s)", c.probe, steps,
                  "configure() ran" if configured else "read only")
+        self._steps_per_rev = steps
+        if self._restore is not None:
+            self._restore_after_power_cycle()
         self._read_power_up_mode()
         if abs(speed - self._speed) > VE_STEP_REV_S:
             self._call(setattr, drive, "motor_speed", self._speed)
@@ -628,9 +644,56 @@ class MotorModule(DiagnosticModule):
         if (why is None and "D" not in letters and not moving and target is None and self._rest_disabled
                 and self._power_up_enabled):
             why = "the motor is on at rest where the IOC had left it off, as this drive powers up (PM)"
-        if why:
-            self._configured = False  # set the drive up again (configure) at rest, as at the first connect
+        if not why:
+            return
+        self._configured = False  # set the drive up again (configure) at rest, as at the first connect
+        if target is None and not self._pos_lost and not math.isnan(self._rest_cm):
+            # It stood still when the power went: restored at set-up to where it stood (J 12-10).
+            encoder = self._rest_encoder_cm if not math.isnan(self._rest_encoder_cm) else self._rest_cm
+            self._restore = (encoder, self._rest_cm, why)
+            log.warning("motor %s: the drive was power-cycled (%s); restoring %s cm at set-up", c.probe, why, _cm(encoder))
+        elif target is not None:
+            self._lose_position(f"{why}: the drive was power-cycled during the move to {target:.3f} cm, so where the "
+                                "probe stopped is not known")
+        else:
             self._lose_position(f"{why}: the drive was power-cycled")
+
+    def _restore_after_power_cycle(self):
+        """At set-up, after the resolution check: the position the drive had at rest goes back in, as Set zero writes 0
+        (EP, then SP, each read back), and its alarm is cleared unless it is a limit switch (pressed now: it stays).
+        A read-back that does not match: POS_LOST. Overrides "no connect clears an alarm" for this case only."""
+        c, drive = self.config, self._drive
+        encoder_cm, drive_cm, why = self._restore
+        self._restore = None
+        steps = lambda cm: int(round(cm / c.cm_per_turn * self._steps_per_rev))
+        self._call(drive.send_text, f"EP{steps(encoder_cm)}")
+        self._call(drive.send_text, f"SP{steps(drive_cm)}")
+        position, drive_count = self._positions()
+        if steps(position) != steps(encoder_cm) or steps(drive_count) != steps(drive_cm):
+            self._lose_position(f"{why}: the drive was power-cycled and writing back {_cm(encoder_cm)} cm failed "
+                                f"(encoder {_cm(position)} cm, drive {_cm(drive_count)} cm after it)")
+            return
+        letters = self._status_letters()
+        alarm_code = self._alarm_code(letters)
+        kept = alarm_code & (ALARM_CW_LIMIT | ALARM_CCW_LIMIT)
+        if alarm_code and not kept:
+            self._call(lambda: drive.clear_alarm)
+        self._power_cycle_time, self._restored_cm = time.time(), encoder_cm
+        self._show_power_cycle()
+        self._rec["error"].set("")
+        self._save_state()
+        log.warning("motor %s: the drive was power-cycled (%s); restored encoder %s cm, drive count %s cm; alarm %s",
+                    c.probe, why, _cm(position), _cm(drive_count),
+                    "none" if not alarm_code else (f"{alarm_text(alarm_code)} kept (a limit switch is pressed)" if kept
+                                                   else f"{alarm_text(alarm_code)} cleared"))
+
+    def _show_power_cycle(self):
+        """POWER_CYCLED until Set zero; the page shows when and which position was restored."""
+        restored = self._power_cycle_time > 0
+        self._rec["power_cycled"].set(int(restored), severity=MINOR_ALARM if restored else 0,
+                                      alarm=SOFT_ALARM if restored else 0)
+        self._rec["power_cycle_time"].set(self._power_cycle_time)
+        self._rec["restored"].set(self._restored_cm)
 
     def _read_power_up_mode(self):
         """PM (Host Command Reference p202, read only, at rest): 2 and 8 power the drive up with the motor on, which
@@ -711,6 +774,9 @@ class MotorModule(DiagnosticModule):
         state = {"steps_per_rev": self._steps_per_rev, "pos_lost": self._pos_lost, "zero_time": self._zero_time,
                  "zero_from": None if math.isnan(self._zero_from) else self._zero_from, "speed_rev_s": self._speed,
                  "rest_count_cm": None if math.isnan(self._rest_cm) else self._rest_cm,
+                 "rest_encoder_cm": None if math.isnan(self._rest_encoder_cm) else self._rest_encoder_cm,
+                 "power_cycle_time": self._power_cycle_time,
+                 "restored_cm": None if math.isnan(self._restored_cm) else self._restored_cm,
                  "move_target_cm": self._move_target_cm, "power_up_enabled": self._power_up_enabled,
                  "rest_disabled": self._rest_disabled}
         try:
@@ -766,11 +832,13 @@ class MotorModule(DiagnosticModule):
             self._set_up()
             position, drive_count = self._positions()
 
-        if (not moving and move is None and not self._check_counts and not math.isnan(drive_count)
+        if (not moving and move is None and not self._check_counts and self._restore is None
+                and not self._setup_pending and not math.isnan(drive_count)
                 and (drive_count != self._rest_cm or self._move_target_cm is not None
                      or self._rest_disabled != ("D" in letters))):
-            # for the next connect's power-cycle check
-            self._rest_cm, self._move_target_cm, self._rest_disabled = drive_count, None, "D" in letters
+            # for the next connect's power-cycle check, and what a power cycle at rest is restored to
+            self._rest_cm, self._rest_encoder_cm = drive_count, position
+            self._move_target_cm, self._rest_disabled = None, "D" in letters
             self._save_state()
 
         with self._lock:
@@ -988,6 +1056,8 @@ class MotorModule(DiagnosticModule):
         self._rec["zero_from"].set(self._zero_from)
         self._rec["error"].set("")
         self._slip = False
+        self._power_cycle_time, self._restored_cm = 0.0, math.nan
+        self._show_power_cycle()
         if self._pos_lost:
             self._pos_lost = False
             self._rec["pos_lost"].set(0)
