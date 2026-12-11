@@ -61,7 +61,10 @@ class OptionsTests(unittest.TestCase):
             (dict(side="west45"), "side must be upper-case"),
             (dict(typo=1), "unknown keys"),
             (dict(stall_s=0), "stall_s must be a positive number"),
-            (dict(speed_rev_s=10), "speed_rev_s must differ from power_on_speed_rev_s"),
+            (dict(power_on_speed_rev_s=10), "power_on_speed_rev_s was removed"),
+            (dict(disable_after_move=False), "disable_after_move was removed"),
+            (dict(max_speed_rev_s=3), "max_speed_rev_s must not be below speed_rev_s"),
+            (dict(min_speed_rev_s=5), "min_speed_rev_s must not be above speed_rev_s"),
         ]:
             with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, message):
                 parse_options(options(**bad))
@@ -81,12 +84,15 @@ class IocTests(unittest.TestCase):
     drive_kwargs = dict(speed_scale=FAST, cw_limit_cm=30, ccw_limit_cm=-40, velocity=4.0)  # set up, not power-cycled
     extra_options = ""
     writers = None  # HAG hosts in the test ACF; None: this host
+    saved_state = None  # the IOC's state file before it starts; None: none
 
     def setUp(self):
         self.epics = epics_client()
         self.drive = FakeDrive(**self.drive_kwargs).start()
         self.addCleanup(self.drive.close)
         self.state = self.enterContext(_TempDir())
+        if self.saved_state is not None:
+            (Path(self.state) / "P29_WEST45_state.json").write_text(json.dumps(self.saved_state), encoding="utf-8")
         self.ioc = IocProcess(self.config_text(), f"{P}:RBV", python_path=[ROOT])
         writers = self.writers if self.writers is not None else [socket.gethostname(), "localhost"]
         (self.ioc.dir / "motor.acf").write_text(_acf(writers), encoding="utf-8")
@@ -116,6 +122,7 @@ stop_switch_mode = 2
 speed_rev_s = 4
 state_dir = "{self.state}"
 timeout_s = 1.0
+max_speed_rev_s = 15
 {self.extra_options}
 """
 
@@ -261,6 +268,7 @@ timeout_s = 1.0
         self.wait_value("DMOV", 1, timeout=15)
         self.assertEqual(len(self.sent("FP")), feeds)
         self.assertFalse(self.drive.enabled)  # disabled once it stood, as after any move
+        self.assertEqual(self.get("POS_LOST"), 0)  # a lost network keeps the counts: no power cycle
 
     def test_a_stop_while_the_drive_is_unreachable_waits_and_goes_first(self):
         self.move(25.0)
@@ -291,23 +299,85 @@ timeout_s = 1.0
         self.assertEqual(self.sent("FP"), [])
         self.assertIn("VAL: refused", self.get("ERROR", as_string=True))  # anything newer than the loss stays
 
-    def test_a_power_cycle_loses_the_position_until_set_zero(self):
+    def saved(self, key, value, tol=None):
+        state = Path(self.state) / "P29_WEST45_state.json"
+
+        def check():
+            saved = json.loads(state.read_text()).get(key) if state.exists() else None
+            return saved == value if tol is None or saved is None else abs(saved - value) <= tol
+        wait_for(check, 10, f"{key} = {value} saved")
+
+    def test_a_power_cycle_at_rest_is_restored(self):
         self.drive.place(5.0)
         self.wait_value("RBV", 5.0, tol=1e-3)
+        self.saved("rest_count_cm", 5.0, tol=1e-3)
+        self.drive.power_cycle()
+        self.drive.alarm = 0x0040  # came back with an alarm that is not a limit switch
+        self.wait_value("RECONNECTS", 1, timeout=20)
+        self.wait_value("POWER_CYCLED", 1, timeout=10)
+        self.assertAlmostEqual(self.get("RBV"), 5.0, places=3)  # written back
+        self.assertAlmostEqual(self.get("RESTORED"), 5.0, places=3)
         self.assertEqual(self.get("POS_LOST"), 0)
+        self.wait_value("ALARM_CODE", 0)  # cleared
+        self.assertEqual(self.drive.velocity, 4.0)  # speed set again
+        self.move(6.0)  # moves work at once
+        self.wait_value("DMOV", 1)
+        self.assertAlmostEqual(self.get("RBV"), 6.0, places=3)
+        self.assertTrue(self.put("SET_ZERO", 1))
+        self.wait_value("POWER_CYCLED", 0)  # the note goes with Set zero
+
+    def test_a_power_cycle_during_a_move_loses_the_position_until_set_zero(self):
+        self.move(25.0)
+        self.wait_value("MOVN", 1, timeout=5)
         self.drive.power_cycle()
         self.wait_value("RECONNECTS", 1, timeout=20)
-        self.assertEqual(self.get("POS_LOST"), 1)
-        self.assertEqual(self.get("RBV"), 0)
-        self.assertIn("position lost", self.get("ERROR", as_string=True))
-        self.assertEqual(self.drive.velocity, 4.0)  # set again after the check
+        self.wait_value("POS_LOST", 1, timeout=5)
+        self.assertEqual(self.get("POWER_CYCLED"), 0)
+        self.assertEqual(read_pv(f"{P}:RBV")["severity"], 3)  # INVALID: a count since the power cycle
+        self.assertIn("during the move", self.get("ERROR", as_string=True))
         self.refused("VAL", 1.0, "POS_LOST")
-        self.assertEqual(self.sent("FP"), [])
+        self.wait_value("DMOV", 1)
         self.assertTrue(self.put("SET_ZERO", 1))
         self.wait_value("POS_LOST", 0)
         self.move(1.0)
         self.wait_value("DMOV", 1)
         self.assertAlmostEqual(self.get("RBV"), 1.0, places=3)
+
+    def test_speed_set_at_rest_is_kept_and_refused_below_the_lowest_or_while_moving(self):
+        self.assertEqual((self.get("SPEED"), self.get("SPEED_SET")), (4.0, 4.0))
+        self.assertTrue(self.put("SPEED_SET", 2.5))
+        self.wait_value("SPEED", 2.5, tol=1e-3)
+        self.assertAlmostEqual(self.get("VELO"), 2.5 * 0.127, places=4)
+        self.assertEqual(self.drive.velocity, 2.5)
+        saved = json.loads((Path(self.state) / "P29_WEST45_state.json").read_text())  # kept for an IOC restart
+        self.assertEqual(saved["speed_rev_s"], 2.5)
+        self.refused("SPEED_SET", 0.1, "lowest allowed speed")
+        self.refused("SPEED_SET", 16.0, "highest allowed speed")
+        self.assertEqual(self.drive.velocity, 2.5)
+        self.move(25.0)
+        self.wait_value("MOVN", 1, timeout=5)
+        self.refused("SPEED_SET", 3.0, "SPEED_SET: refused while the probe moves")
+        self.wait_value("DMOV", 1)
+        self.assertEqual(self.drive.velocity, 2.5)
+
+    def test_a_power_cycle_at_count_0_is_told_by_the_motor_on_and_a_pressed_limit_stays(self):
+        self.saved("rest_disabled", True)
+        self.saved("power_up_enabled", True)
+        self.assertEqual(self.get("DRIVE_RBV"), 0)
+        self.drive.power_cycle()  # PM 2: comes back with the motor on, counts 0 as before
+        self.drive.alarm = 0x0002  # CCW limit switch pressed
+        self.wait_value("RECONNECTS", 1, timeout=20)
+        self.wait_value("POWER_CYCLED", 1, timeout=10)
+        self.assertEqual(self.get("POS_LOST"), 0)
+        self.assertEqual(self.get("ALARM_CODE"), 2)  # a pressed limit switch is not cleared
+        self.wait_value("ENABLED", 0, timeout=10)  # and switched off
+
+    def test_a_motor_found_enabled_at_rest_is_disabled(self):
+        self.wait_value("ENABLED", 0)
+        self.drive.enabled = True  # e.g. left on by another program, or a move that ended while the IOC was away
+        self.wait_value("ENABLED", 1, timeout=5)
+        self.wait_value("ENABLED", 0, timeout=10)
+        self.assertFalse(self.drive.enabled)
 
     def test_encoder_and_drive_disagree_is_a_warning(self):
         self.drive.mismatch_steps = 2000  # 0.1 rev
@@ -316,9 +386,9 @@ timeout_s = 1.0
         self.wait_value("DMOV", 1)
 
     def test_only_command_records_are_writable(self):
-        for name in ("VAL", "STOP", "SET_ZERO", "CLEAR_ALARM"):
+        for name in ("VAL", "STOP", "SET_ZERO", "CLEAR_ALARM", "SPEED_SET"):
             self.assertTrue(self.epics.get_pv(f"{P}:{name}", connect=True, timeout=5).write_access, name)
-        for name in ("RBV", "DMOV", "TARGET", "CONNECTED", "ERROR", "SPEED"):
+        for name in ("RBV", "DMOV", "TARGET", "CONNECTED", "ERROR", "SPEED", "SLIP"):
             self.assertFalse(self.epics.get_pv(f"{P}:{name}", connect=True, timeout=5).write_access, name)
 
     @unittest.skipUnless(pva_available(), "needs p4p and kernel IPv6")
@@ -342,6 +412,11 @@ class WatchdogTests(IocTests):
         time.sleep(4)  # longer than stall_s: still progressing, so not stopped
         self.assertEqual(self.get("DMOV"), 0)
         self.assertEqual(self.sent("ST"), [])
+        self.assertEqual(self.get("SLIP"), 0)
+        self.drive.mismatch_steps = -4000  # the encoder falls 0.2 rev behind: warned about, the move goes on
+        self.wait_value("SLIP", 1)
+        self.assertEqual(self.get("DMOV"), 0)
+        self.assertEqual(self.sent("ST"), [])
         self.drive.jam = True
         self.wait_value("DMOV", 1, timeout=10)
         self.wait_value_text("ERROR", "made no progress for 2 s")
@@ -354,12 +429,15 @@ for _name in [n for n in vars(IocTests) if n.startswith("test_")]:
 
 
 class PoweredUpAtStartTests(IocTests):
-    """A drive found with its power-up speed when the IOC starts has lost its position too."""
-    drive_kwargs = dict(speed_scale=FAST)  # VE 10: just powered up
+    """Counts at 0 where the IOC's state file says the drive stood elsewhere: power-cycled while the IOC was down,
+    restored at start."""
+    drive_kwargs = dict(speed_scale=FAST)  # counts 0: just powered up
+    saved_state = {"steps_per_rev": 20000, "rest_count_cm": 5.0, "rest_encoder_cm": 5.0}
 
-    def test_position_lost_at_start(self):
-        self.assertEqual(self.get("POS_LOST"), 1)
-        self.refused("VAL", 1.0, "POS_LOST")
+    def test_restored_at_start(self):
+        self.wait_value("POWER_CYCLED", 1)
+        self.assertAlmostEqual(self.get("RBV"), 5.0, places=3)
+        self.assertEqual(self.get("POS_LOST"), 0)
 
 
 for _name in [n for n in vars(IocTests) if n.startswith("test_")]:
@@ -371,7 +449,7 @@ class AccessTests(IocTests):
     writers = ["some-other-host"]
 
     def test_an_unlisted_host_cannot_move(self):
-        for name in ("VAL", "STOP", "SET_ZERO", "CLEAR_ALARM"):
+        for name in ("VAL", "STOP", "SET_ZERO", "CLEAR_ALARM", "SPEED_SET"):
             self.assertFalse(self.epics.get_pv(f"{P}:{name}", connect=True, timeout=5).write_access, name)
 
 

@@ -22,13 +22,14 @@ address = "<P29 drive address>"     # IP address of the drive on the internal ne
 # port = 7776                       # the drive's eSCL TCP port
 cm_per_turn = 0.127                 # P29's screw (the other 45-degree drives: 0.254)
 stop_switch_mode = 2                # DL2: limit switches energized closed, as the old 45-degree code set it
-speed_rev_s = 4                     # VE, set at rest when the drive has another (4 rev/s x 0.127 cm = 0.508 cm/s)
-state_dir = "/var/lib/diag-ioc/motor"   # Motor_Control's address cache file and the IOC's state (POS_LOST)
+speed_rev_s = 4                     # default VE (4 rev/s x 0.127 cm = 0.508 cm/s); SPEED_SET (the page) changes it
+state_dir = "/var/lib/diag-ioc/motor"   # Motor_Control's address cache file and the IOC's state (POS_LOST, speed, last count)
 # poll_s = 0.2                      # status and position read every 0.2 s
 # timeout_s = 2.0                   # wait for each connect and reply
 # stall_s = 10.0                    # watchdog: no encoder progress this long, then STOP (motor_recovery.py)
 # max_move_s = 300.0                # any move stopped after this (Motor_Control.py's 5 min)
 # mismatch_rev = 0.01               # encoder vs drive count at rest, above this: POS_MISMATCH warning
+max_speed_rev_s = 15                # SPEED_SET above this is refused (J's limit for P29); leave out for none
+# min_speed_rev_s = 0.5             # SPEED_SET below this is refused
+# slip_rev = 0.1                    # encoder behind the drive count during a move, above this: SLIP warning
 # reissue_max = 3                   # a move that stood short for no reason is sent again (move_45deg_probes)
-# disable_after_move = true         # motor current off after every move, as the old 45-degree code did
-# power_on_speed_rev_s = 10.0       # VE right after power-up: seen at a connect, the position is lost (POS_LOST)
