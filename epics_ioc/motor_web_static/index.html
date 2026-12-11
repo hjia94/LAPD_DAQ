@@ -5,60 +5,70 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Probe drive</title>
 <style>
+  /* High contrast: black on white (white on black in dark mode), 2 px borders, no pale text, no see-through
+     disabled buttons. Warnings are black on yellow, errors white on dark red. */
   :root {
-    --bg: #f6f7f9; --card: #fff; --text: #1b1f24; --muted: #5d6670; --line: #dde1e6;
-    --ok: #1a7f37; --warn: #9a6700; --bad: #cf222e; --accent: #0969da; --stop: #d1242f;
+    --bg: #ffffff; --card: #ffffff; --text: #000000; --muted: #000000; --line: #000000;
+    --ok: #005a16; --warn-bg: #ffd400; --warn-text: #000000; --bad: #a40000; --accent: #0033a0; --stop: #b30000;
+    --off-bg: #d9d9d9; --off-text: #3a3a3a; --field: #ffffff;
   }
   @media (prefers-color-scheme: dark) {
-    :root { --bg: #0f1216; --card: #171b21; --text: #e6e9ed; --muted: #9aa4ae; --line: #2b313a;
-            --ok: #3fb950; --warn: #d29922; --bad: #f85149; --accent: #4493f8; --stop: #da3633; }
+    :root { --bg: #000000; --card: #000000; --text: #ffffff; --muted: #ffffff; --line: #ffffff;
+            --ok: #5cff8a; --warn-bg: #ffd400; --warn-text: #000000; --bad: #ff5c5c; --accent: #4d8dff; --stop: #d40000;
+            --off-bg: #2e2e2e; --off-text: #c8c8c8; --field: #000000; }
   }
   * { box-sizing: border-box; }
-  body { margin: 0; font: 16px/1.4 system-ui, -apple-system, "Segoe UI", sans-serif; background: var(--bg); color: var(--text); }
-  header { display: flex; align-items: center; gap: .75rem; padding: .8rem 1rem; border-bottom: 1px solid var(--line); background: var(--card); }
-  header h1 { font-size: 1.1rem; margin: 0; white-space: nowrap; }
-  header .where { font-weight: 600; white-space: nowrap; }
+  body { margin: 0; font: 17px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; background: var(--bg); color: var(--text); }
+  header { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem .75rem; padding: .8rem 1rem; border-bottom: 2px solid var(--line); background: var(--card); }
+  header h1 { font-size: 1.15rem; margin: 0; white-space: nowrap; }
+  header .where { font-weight: 700; white-space: nowrap; }
   header button { margin-left: auto; padding: .35rem .7rem; white-space: nowrap; }
   main { max-width: 34rem; margin: 0 auto; padding: 1rem; display: grid; grid-template-columns: minmax(0, 1fr); gap: 1rem; }
-  .card { background: var(--card); border: 1px solid var(--line); border-radius: 10px; padding: 1rem; }
-  .position { font: 600 3rem/1.1 ui-monospace, "SF Mono", Menlo, Consolas, monospace; font-variant-numeric: tabular-nums; }
-  .position small { font-size: 1.2rem; color: var(--muted); }
-  .sub { color: var(--muted); margin-top: .3rem; min-height: 1.4em; }
+  .card { background: var(--card); border: 2px solid var(--line); border-radius: 10px; padding: 1rem; }
+  .position { font: 700 3.2rem/1.1 ui-monospace, "SF Mono", Menlo, Consolas, monospace; font-variant-numeric: tabular-nums; }
+  .position small { font-size: 1.3rem; font-weight: 700; }
+  .position.lost { color: var(--off-text); }
+  .sub { font-weight: 600; margin-top: .3rem; min-height: 1.4em; }
   .chips { display: flex; flex-wrap: wrap; gap: .4rem; margin-top: .75rem; }
-  .chip { border: 1px solid var(--line); border-radius: 999px; padding: .15rem .6rem; font-size: .85rem; color: var(--muted); }
+  .chip { border: 2px solid var(--line); border-radius: 999px; padding: .15rem .65rem; font-size: .95rem; font-weight: 700; color: var(--text); }
   .chip.ok { color: var(--ok); border-color: var(--ok); }
-  .chip.warn { color: var(--warn); border-color: var(--warn); }
+  .chip.warn { color: var(--warn-text); background: var(--warn-bg); border-color: var(--warn-bg); }
   .chip.bad { color: #fff; background: var(--bad); border-color: var(--bad); }
-  .banner { border-radius: 8px; padding: .6rem .8rem; background: var(--bad); color: #fff; font-weight: 600; }
-  .banner.warn { background: var(--warn); }
-  .error { color: var(--bad); font-size: .9rem; }
-  .last { color: var(--muted); font-size: .85rem; }
+  .banner { display: flex; gap: .5rem; align-items: flex-start; border-radius: 8px; padding: .7rem .85rem; background: var(--bad); color: #fff; font-weight: 700; border: 2px solid var(--bad); }
+  .banner.warn { background: var(--warn-bg); color: var(--warn-text); border-color: var(--warn-text); }
+  .banner span { flex: 1; }
+  .banner button.close { padding: 0 .45rem; background: transparent; border: 2px solid currentColor; color: inherit; font-size: 1.2rem; line-height: 1.2; }
+  .error { color: var(--bad); font-size: 1rem; font-weight: 700; }
+  .hint { font-size: .95rem; text-align: center; }
+  .hint.left { text-align: left; margin-top: .35rem; }
+  .last { font-size: .95rem; }
   .row { display: flex; gap: .5rem; align-items: center; }
-  .row + .row { margin-top: .75rem; }
-  label { color: var(--muted); font-size: .9rem; min-width: 3.5rem; }
-  input, select { font: inherit; padding: .5rem; border: 1px solid var(--line); border-radius: 8px; background: var(--bg); color: var(--text); min-width: 0; }
+  .row + .row { margin-top: .8rem; }
+  label { font-size: 1rem; font-weight: 700; min-width: 3.7rem; }
+  input, select { font: inherit; font-weight: 600; padding: .5rem; border: 2px solid var(--line); border-radius: 8px; background: var(--field); color: var(--text); min-width: 0; }
+  input::placeholder { color: var(--off-text); opacity: 1; }
   input[type=number] { flex: 1; font-variant-numeric: tabular-nums; }
-  button { font: inherit; padding: .55rem 1rem; border-radius: 8px; border: 1px solid var(--line); background: var(--card); color: var(--text); cursor: pointer; }
+  input:focus, select:focus, button:focus-visible { outline: 3px solid var(--accent); outline-offset: 2px; }
+  button { font: inherit; font-weight: 700; padding: .55rem 1rem; border-radius: 8px; border: 2px solid var(--line); background: var(--card); color: var(--text); cursor: pointer; }
   button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
-  button:disabled { opacity: .45; cursor: not-allowed; }
-  button.stop { width: 100%; padding: 1.1rem; font-size: 1.5rem; font-weight: 800; letter-spacing: .08em; background: var(--stop); border-color: var(--stop); color: #fff; }
+  button:disabled { background: var(--off-bg); color: var(--off-text); border: 2px dashed var(--off-text); cursor: not-allowed; }
+  button.stop { width: 100%; padding: 1.1rem; font-size: 1.6rem; font-weight: 900; letter-spacing: .08em; background: var(--stop); border-color: var(--text); color: #fff; }
   #sign { padding-left: .7rem; padding-right: .7rem; }
-  .jog button { flex: 1; font-weight: 600; padding-left: .5rem; padding-right: .5rem; min-width: 0; }
+  .jog button { flex: 1; padding-left: .5rem; padding-right: .5rem; min-width: 0; }
   .secondary { display: flex; gap: .5rem; flex-wrap: wrap; }
   .secondary button { flex: 1; }
   .hidden { display: none !important; }
-  dialog { border: 1px solid var(--line); border-radius: 12px; background: var(--card); color: var(--text); max-width: 26rem; width: calc(100% - 2rem); }
-  dialog::backdrop { background: rgba(0,0,0,.45); }
+  dialog { border: 2px solid var(--line); border-radius: 12px; background: var(--card); color: var(--text); max-width: 26rem; width: calc(100% - 2rem); font-weight: 600; }
+  dialog::backdrop { background: rgba(0,0,0,.6); }
   dialog .buttons { display: flex; gap: .5rem; justify-content: flex-end; margin-top: 1rem; }
-  .closed { text-align: center; color: var(--bad); font-weight: 600; }
-  .hint { color: var(--muted); font-size: .8rem; text-align: center; }
+  .closed { text-align: center; color: var(--bad); font-weight: 700; }
 </style>
 </head>
 <body>
 <header>
   <h1>Probe drive</h1>
   <span class="where" id="where"></span>
-  <button id="change" class="hidden">Change probe</button>
+  <button id="change" class="hidden">Change</button>
 </header>
 <main>
   <div id="closed" class="card closed hidden"></div>
@@ -98,6 +108,12 @@
         <button id="zero">Set zero</button>
         <button id="clear" class="hidden">Clear alarm</button>
       </div>
+      <div class="row">
+        <label for="speed">Speed</label>
+        <input id="speed" type="number" step="any" inputmode="decimal" placeholder="rev/s">
+        <button id="setSpeed">Set</button>
+      </div>
+      <p class="hint left" id="speedInfo"></p>
       <p class="error" id="error"></p>
       <p class="last" id="last"></p>
     </div>
@@ -114,6 +130,8 @@
 const $ = id => document.getElementById(id);
 const STORE = "motor_web.drive";
 let info = null, drive = null, socket = null, latest = null, nextId = 1, note = null;  // note: this page's own message
+let slipClosed = false;
+let powerCycleClosed = 0;  // POWER_CYCLE_TIME of the note this page closed; a later power cycle shows again  // this page closed the SLIP warning; it shows again at the next slip
 const pending = new Map();  // command id -> {what}
 
 function ask(text) {
@@ -197,8 +215,10 @@ function render() {
   const alarm = (pv.ALARM && pv.ALARM.v) || "";
 
   $("position").innerHTML = `${connected ? fmt(num(pv, "RBV")) : "–"}<small> cm</small>`;
+  $("position").classList.toggle("lost", posLost);  // a count since a power cycle, not where the probe is
   const target = num(pv, "TARGET");
   $("motion").textContent = !linked ? "The IOC cannot be reached" : !connected ? "The drive is not connected"
+    : posLost ? "Position lost: this number is not where the probe is"
     : moving ? (target !== null ? `Moving to ${fmt(target)} cm` : "Moving") : "At rest";
 
   const chips = [];
@@ -217,13 +237,44 @@ function render() {
 
   const banners = [];
   if (linked && num(pv, "STOP_PENDING") === 1) banners.push(["", "STOP pending: the drive is not answering. The STOP goes out the moment it does."]);
-  if (posLost) banners.push(["", "The drive was power-cycled and has lost its position. Check where the probe is, then Set zero."]);
-  if (mismatch) banners.push(["warn", "Encoder and drive count disagree. Moves still work; check the drive when you can."]);
+  const cycledAt = num(pv, "POWER_CYCLE_TIME");
+  if (num(pv, "POWER_CYCLED") === 1 && cycledAt && cycledAt !== powerCycleClosed) {
+    banners.push(["warn", `The drive was power-cycled (${clock(cycledAt)}). The IOC wrote back its last position at rest, ` +
+      `${fmt(num(pv, "RESTORED"))} cm, and cleared its alarm (a pressed limit switch stays). If the probe may have ` +
+      "moved while the drive was off, check where it is and Set zero; otherwise carry on.",
+      () => { powerCycleClosed = cycledAt; render(); }]);
+  }
+  if (posLost) banners.push(["", "The position is lost (the drive was power-cycled during a move, or its position could not be written back). " +
+    "Check where the probe is, then Set zero. The message below says why."]);
+  const speed = num(pv, "SPEED"), speedDefault = num(pv, "SPEED_DEFAULT");
+  const offDefault = speed !== null && speedDefault !== null && Math.abs(speed - speedDefault) > 0.005;
+  const apart = Math.abs((num(pv, "DRIVE_RBV") ?? 0) - (num(pv, "RBV") ?? 0));
+  if (num(pv, "SLIP") === 1 && !slipClosed) {
+    banners.push(["warn", moving
+      ? `The encoder is falling behind the drive count (${fmt(apart)} cm apart now): the motor may be slipping at ` +
+        `${fmt(speed, 2)} rev/s. The move goes on; press STOP if you want it to stop.`
+      : `The encoder fell behind the drive count during the last move, at ${fmt(speed, 2)} rev/s: the motor may have slipped.`,
+      () => { slipClosed = true; render(); }]);
+  }
+  if (num(pv, "SLIP") !== 1) slipClosed = false;
+  if (mismatch) banners.push(["warn", "Encoder and drive count disagree" +
+    (offDefault ? ` (speed ${fmt(speed, 2)} rev/s, default ${fmt(speedDefault, 2)}: the motor may have slipped)` : "") +
+    ". Moves still work. The position shown is the encoder's; check where the probe is and Set zero if needed."]);
   if (num(pv, "STAT:STALE") === 1 && connected) banners.push(["warn", "No fresh reading from the drive."]);
-  $("banners").replaceChildren(...banners.map(([cls, text]) => {
+  $("banners").replaceChildren(...banners.map(([cls, text, close]) => {
     const el = document.createElement("div");
     el.className = `banner ${cls}`;
-    el.textContent = text;
+    const span = document.createElement("span");
+    span.textContent = text;
+    el.append(span);
+    if (close) {
+      const button = document.createElement("button");
+      button.className = "close";
+      button.title = "Close this warning";
+      button.textContent = "×";
+      button.onclick = close;
+      el.append(button);
+    }
     return el;
   }));
 
@@ -232,6 +283,13 @@ function render() {
   const canMove = live && connected && !posLost;
   for (const id of ["go", "jogUp", "jogDown"]) $(id).disabled = !canMove;
   $("zero").disabled = !(live && connected) || moving;
+  $("setSpeed").disabled = !(live && connected) || moving;
+  const cmPerTurn = num(pv, "CM_PER_TURN");
+  $("speedInfo").textContent = speed === null ? "" : `Now ${fmt(speed, 2)} rev/s` +
+    (cmPerTurn !== null ? ` = ${fmt(speed * cmPerTurn, 3)} cm/s` : "") +
+    (speedDefault !== null ? `, default ${fmt(speedDefault, 2)}` : "") +
+    (num(pv, "SPEED_MIN") !== null ? `, lowest ${fmt(num(pv, "SPEED_MIN"), 2)}` : "") +
+    (num(pv, "SPEED_MAX") !== null ? `, highest ${fmt(num(pv, "SPEED_MAX"), 2)}` : "") + ". Changes at rest only.";
   $("clear").classList.toggle("hidden", !(alarm || limCw || limCcw));
   $("clear").disabled = !(live && connected);
 
@@ -275,6 +333,13 @@ $("zero").onclick = async () => {
   if (await ask(`Make the present position (${fmt(num(pv, "RBV"))} cm) the new zero?`)) send("zero");
 };
 $("clear").onclick = () => send("clear");
+$("setSpeed").onclick = () => {
+  const value = parseFloat($("speed").value);
+  if (!Number.isFinite(value)) { say("Enter a speed in rev/s."); return; }
+  send("speed", {value});
+  $("speed").value = "";
+};
+$("speed").addEventListener("keydown", e => { if (e.key === "Enter") $("setSpeed").click(); });
 
 // -- the connection ---------------------------------------------------------------------------------------------------
 function closed(text) {

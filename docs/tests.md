@@ -36,7 +36,7 @@ back-compat.
 | [`test_daq_spool.py`](#test_daq_spoolpy) | 24 | any PC | no |
 | [`test_daq_check_helpers.py`](#test_daq_check_helperspy) | 5 | any PC | no |
 | [`test_motor_control_keep_open.py`](#test_motor_control_keep_openpy) | 6 | any PC | no (fake drive) |
-| [`test_motor_ioc.py`](#test_motor_iocpy) | 20 | any PC | no (fake drive; needs bapsf_epics_core) |
+| [`test_motor_ioc.py`](#test_motor_iocpy) | 24 | any PC | no (fake drive; needs bapsf_epics_core) |
 | [`test_motor_web.py`](#test_motor_webpy) | 15 | any PC | no (fake drive; needs bapsf_epics_core, fastapi) |
 | [`test_motor_recovery.py`](#test_motor_recoverypy) | 39 | any PC | no |
 | [`test_scope_hw.py`](#test_scope_hwpy) | 2 | hardware PC | **yes** (scope) |
@@ -179,8 +179,8 @@ test needs p4p and kernel IPv6. Each IOC test starts `python -m diag_ioc` in a
 subprocess on a private loopback EPICS environment. Covers: one drive connection for the whole run, start-up reads only,
 a move arrives and disables the motor, STOP, a new destination while moving,
 Set zero (and its refusal while moving), a limit switch and Clear alarm, a power-cycled drive
-(position lost until Set zero, also at start), a lost and a silent drive (moves refused, the move followed again, nothing resent), a STOP sent while the drive is unreachable (pending, sent first), encoder/drive mismatch (a warning), the
-progress watchdog (a slow move left alone, a stuck one stopped), and which records the access file lets a host write.
+(at rest: position written back, alarm cleared but a pressed limit kept, also at start from the state file and at count 0 by the motor on at reconnect; during a move: position lost and INVALID until Set zero; a lost network is not one), a motor found enabled at rest (disabled), a lost and a silent drive (moves refused, the move followed again, nothing resent), a STOP sent while the drive is unreachable (pending, sent first), encoder/drive mismatch (a warning), the speed (SPEED_SET kept in the state file; refused below the lowest, above the highest speed and while moving), the
+progress watchdog (a slow move left alone, a stuck one stopped; an encoder falling behind mid-move only warned about, SLIP), and which records the access file lets a host write.
 
 ### `test_motor_web.py`
 
@@ -189,7 +189,7 @@ EPICS; the page tests start the fake drive and the motor IOC as `test_motor_ioc.
 use the page's WebSocket as a browser would.
 **Needs hardware:** no. Needs the `diag_ioc` package, softioc, pyepics, fastapi and httpx;
 skipped without them. Covers: a move from the page, a second page asked before changing the
-destination of a moving probe, STOP from another page, Set zero (refused while moving),
+destination of a moving probe, STOP from another page, Set zero and the speed (refused while moving),
 the rate limit never holding back STOP, the IOC unreachable, viewer limits, and a WebSocket
 from another site refused.
 

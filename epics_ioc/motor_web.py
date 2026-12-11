@@ -8,8 +8,8 @@ and its PV prefix. Serves 127.0.0.1:8082 (MOTOR_WEB_HOST, MOTOR_WEB_PORT); the l
 - The page never talks to a drive: it reads and writes the IOC's PVs over CA, so the IOC's checks apply to it as to
   every other client. CA, not PVA: the IOC's access file lets this machine write, and CA's host check is the tested one.
 - Each page first chooses the probe port and side; only then are its controls live.
-- Any page may move, STOP, Set zero and Clear alarm. A move while the probe moves needs a confirmation from that page
-  ("probe is moving; change its destination?"). STOP is never refused, rate-limited or queued behind another write.
+- Any page may move, STOP, Set zero, Clear alarm and set the speed (rev/s, at rest). A move while the probe moves
+  needs a confirmation from that page ("probe is moving; change its destination?"). STOP is never refused, rate-limited or queued behind another write.
 - Every page shows what the last command from any page was, and from which address.
 - Limits as on the interferometer and pressure pages: 20 viewers, 3 pages per address. A WebSocket from a page served
   by another site (its Origin) is refused, so a web page elsewhere cannot drive the motor through a lab browser.
@@ -65,9 +65,10 @@ LOG_LINES_PER_MIN = 30
 
 # The PVs each page shows, after the drive's prefix. Text ones are read as text.
 NUMBERS = ("RBV", "DRIVE_RBV", "DMOV", "MOVN", "TARGET", "POS_LOST", "POS_MISMATCH", "ENABLED", "ALARM_CODE", "LIM_CW",
-           "LIM_CCW", "CONNECTED", "STOP_PENDING", "ZERO_TIME", "ZERO_FROM", "VELO", "STAT:STALE")
+           "LIM_CCW", "CONNECTED", "STOP_PENDING", "ZERO_TIME", "ZERO_FROM", "SPEED", "VELO", "SPEED_SET", "SPEED_DEFAULT",
+           "SPEED_MIN", "SPEED_MAX", "POWER_CYCLED", "POWER_CYCLE_TIME", "RESTORED", "CM_PER_TURN", "SLIP", "STAT:STALE")
 TEXTS = ("STATUS", "ALARM", "ERROR")
-COMMANDS = {"move": "VAL", "stop": "STOP", "zero": "SET_ZERO", "clear": "CLEAR_ALARM"}
+COMMANDS = {"move": "VAL", "stop": "STOP", "zero": "SET_ZERO", "clear": "CLEAR_ALARM", "speed": "SPEED_SET"}
 
 
 #===================================================================================================================================================
@@ -258,6 +259,13 @@ async def handle_command(message, address, hub, channels, limiter):
             return {"kind": "confirm", "id": cid, "drive": key, "value": value,
                     "message": f"The probe is moving{where}. Change its destination to {value:.3f} cm?"}
         what, put_value = f"move to {value:.3f} cm", value
+    elif cmd == "speed":  # rev/s; the IOC checks it (lowest speed, at rest) and ERROR says why not
+        value = _number(command.get("value"))
+        if value is None:
+            return dict(reply, ok=False, message="the speed must be a number (rev/s)")
+        if hub.moving(key):
+            return dict(reply, ok=False, message="the speed can only be changed at rest")
+        what, put_value = f"speed {value:.3f} rev/s", value
     elif cmd == "zero":
         if hub.moving(key):
             return dict(reply, ok=False, message="Set zero is refused while the probe moves; STOP first")
