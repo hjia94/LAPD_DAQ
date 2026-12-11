@@ -1,0 +1,58 @@
+# /etc/nginx/sites-available/diagnostic on the motor VM (enabled by a symlink in sites-enabled), as on the interferometer
+# host (bapsf_interferometer deploy/nginx/). The VM keeps the real file, with its address in place of <VM NAT address>.
+# The probe page at http://<Windows PC address>/diagnostic/probes/: the Windows PC forwards its port 80 to this VM
+# (VirtualBox NAT port forward), nginx passes it on to motor_web, which listens on 127.0.0.1 only. Install steps:
+# epics_ioc/README.md, "Run as services".
+
+# WebSocket upgrade: "upgrade" when the browser asks for it, otherwise a normal keep-alive-less request.
+map $http_upgrade $connection_upgrade {
+	default upgrade;
+	''      close;
+}
+
+# Requests in progress per viewer address. Generous on purpose: motor_web's own caps (3 pages per address, 20 in all)
+# refuse first and say why; this only stops one PC flooding plain requests from taking all of its 80 connections.
+limit_conn_zone $binary_remote_addr zone=diag_per_address:1m;
+
+server {
+	# The address VirtualBox's port forward delivers to (the NAT adapter's), never 0.0.0.0: the drive network
+	# (bridged adapter) must not reach the page.
+	listen <VM NAT address>:80;
+	server_name _;
+	server_tokens off;
+	limit_conn diag_per_address 20;
+	limit_conn_status 429;
+	# Commands go over the WebSocket; only the passphrase form has a body, a few bytes.
+	client_max_body_size 1k;
+
+	# Without the trailing slash the page's relative links (static/, api/info, ws) would resolve under /diagnostic/.
+	location = /diagnostic/probes {
+		return 301 /diagnostic/probes/;
+	}
+
+	location /diagnostic/probes/ {
+		# The trailing slash strips the prefix: /diagnostic/probes/ws reaches motor_web as /ws.
+		proxy_pass http://127.0.0.1:8082/;
+		proxy_http_version 1.1;
+		proxy_set_header Upgrade $http_upgrade;
+		proxy_set_header Connection $connection_upgrade;
+		# The Host the browser sent, port included: motor_web refuses a WebSocket whose Origin is not this Host, and
+		# $host would drop a port if Windows forwards from another one than 80.
+		proxy_set_header Host $http_host;
+		# The viewer's own address, replacing anything the browser sent: motor_web's per-address limits and "last
+		# command from" use it. motor_web reads this header from 127.0.0.1 only (server_settings).
+		proxy_set_header X-Forwarded-For $remote_addr;
+		# motor_web pings every 30 s and drops a dead peer after 60 s more; 90 s covers a quiet socket.
+		proxy_read_timeout 90s;
+		proxy_send_timeout 90s;
+		# Frames go straight through, never held in nginx's buffers.
+		proxy_buffering off;
+		# motor_web logs every command with its address; errors still go to error.log.
+		access_log off;
+	}
+
+	# Nothing else is served yet.
+	location / {
+		return 404;
+	}
+}
