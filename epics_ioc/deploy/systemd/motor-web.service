@@ -18,6 +18,8 @@ Environment=MPLBACKEND=Agg
 Environment=MPLCONFIGDIR=/var/cache/motor-web
 CacheDirectory=motor-web
 Environment=PYTHONUNBUFFERED=1
+# The passphrase file, /etc/diag-ioc/motor-web.passphrase (root:diag-ioc 0640), is read from /etc; a new one is
+# picked up without a restart (README, "The page").
 # Overrides, e.g. MOTOR_WEB_PORT (nginx's proxy_pass must match) or EPICS_CA_*. Never MOTOR_WEB_HOST: nginx is the
 # one way in.
 EnvironmentFile=-/etc/diag-ioc/motor-web.env

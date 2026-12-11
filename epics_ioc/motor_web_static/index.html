@@ -348,8 +348,17 @@ function closed(text) {
   render();
 }
 
+// Not (or no longer) logged in: the same address then serves the passphrase box. The reason goes with it.
+const LOGGED_OUT = 4401;
+function toLogin(reason) {
+  if (reason) sessionStorage.setItem("motor_web.closed", reason);
+  location.reload();
+}
+
 async function start() {
-  info = await (await fetch("api/info")).json();
+  const response = await fetch("api/info", {cache: "no-store"});
+  if (response.status === 401) { toLogin(""); return; }
+  info = await response.json();
   fillChooser();
   choose(localStorage.getItem(STORE));
   const url = new URL("ws", location.href);
@@ -359,7 +368,7 @@ async function start() {
     const m = JSON.parse(event.data);
     if (m.kind === "status") { latest = m; render(); } else onReply(m);
   };
-  socket.onclose = event => closed(event.reason ? `${event.reason}. Reload the page to try again.` : "Disconnected. Reload the page to reconnect.");
+  socket.onclose = event => event.code === LOGGED_OUT ? toLogin(event.reason) : closed(event.reason ? `${event.reason}. Reload the page to try again.` : "Disconnected. Reload the page to reconnect.");
   setInterval(render, 1000);
 }
 start().catch(e => closed(`The page could not start: ${e}`));

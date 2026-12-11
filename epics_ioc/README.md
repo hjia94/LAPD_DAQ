@@ -75,6 +75,8 @@ python3 -m venv /opt/LAPD_DAQ/.venv
 /opt/LAPD_DAQ/.venv/bin/pip install "<bapsf_epics_core checkout>[ioc,clients]" -c <bapsf_epics_core checkout>/constraints.txt
 /opt/LAPD_DAQ/.venv/bin/pip install -e "/opt/LAPD_DAQ[motor-web]"
 install -d /etc/diag-ioc                         # motor.toml and motor.acf as in Run; state_dir under /var/lib/diag-ioc
+/opt/LAPD_DAQ/.venv/bin/python -m epics_ioc.motor_web --set-passphrase   # asks twice
+chown root:diag-ioc /etc/diag-ioc/motor-web.passphrase && chmod 0640 /etc/diag-ioc/motor-web.passphrase
 cp /opt/LAPD_DAQ/epics_ioc/deploy/systemd/motor-*.service /etc/systemd/system/
 systemctl daemon-reload && systemctl enable --now motor-ioc motor-web
 
@@ -97,6 +99,7 @@ systemctl unmask nginx && systemctl daemon-reload && systemctl enable --now ngin
   lets the viewers in. Any outside port works: nginx passes the browser's `Host`, port included (`$http_host`), and
   the page compares it with the WebSocket's `Origin`.
 - Logs: `journalctl -u motor-ioc`, `journalctl -u motor-web`.
+- A new passphrase later: run `--set-passphrase` again (it keeps the file's owner and mode). No restart.
 
 ## Motor PVs
 
@@ -241,8 +244,16 @@ If a call still hangs, after 3 x `timeout_s` `CONNECTED` goes to 0 and new comma
 ## The page
 
 - The page talks only to the IOC, over CA. It never opens the drive, so the IOC's checks apply to it as to any client.
-- A page first chooses the probe port and side (P29, WEST45). The browser remembers the choice. This is not a login:
-  anyone who opens the page can move the probe.
+- One shared passphrase guards the page. Without it a browser gets only the passphrase box: no position, no status, no
+  commands. Typed once, it holds for 7 days in that browser (a cookie, not the address), until the passphrase changes,
+  or until the page restarts.
+- The passphrase file (`MOTOR_WEB_PASSPHRASE_FILE`, default `/etc/diag-ioc/motor-web.passphrase`) holds only its scrypt
+  hash and stays on the host. `python -m epics_ioc.motor_web --set-passphrase` (as root) asks for a new one twice and
+  replaces the file; within 2 s every open page goes back to the box. No file, or one the page cannot read: nobody gets
+  in, and the page's log says why.
+- Wrong passphrases: 5 a minute per address, each logged with the address. A login form from another site is refused.
+- Plain http: the passphrase crosses the network readable. Use one that is used nowhere else.
+- A page first chooses the probe port and side (P29, WEST45). The browser remembers the choice.
 - It shows the position, whether it moves and where to, the motor and limit state, the IOC's `ERROR` text with the
   time it was set, and the last command from any page with the address it came from.
 - Go to takes a position in cm. The ± button changes its sign (phone number pads may have no minus key).

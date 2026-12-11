@@ -22,7 +22,7 @@ server {
 	server_tokens off;
 	limit_conn diag_per_address 20;
 	limit_conn_status 429;
-	# Commands go over the WebSocket; no request needs a body.
+	# Commands go over the WebSocket; only the passphrase form has a body, a few bytes.
 	client_max_body_size 1k;
 
 	# Without the trailing slash the page's relative links (static/, api/info, ws) would resolve under /diagnostic/.
