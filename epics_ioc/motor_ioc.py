@@ -24,10 +24,11 @@ One worker thread owns the drive and its connection and makes every call to it, 
 - after a connect the drive is set up only once the motor stands: the first time in this IOC, and after a power cycle,
   Motor_Control's configure() (equal resolutions, DL) without its alarm clear; otherwise reads only. VE is written
   when it is not the speed in use. Nothing at connect clears an alarm: that is Clear alarm's job;
-- a power cycle is told at the first reading after a connect: the counts back at 0 where the IOC last saw something
-  else, or the motor on at rest where the IOC had left it off (drive power-up mode PM 2/8). At rest it is restored at
-  set-up (the saved position written back, the alarm cleared unless a limit switch, POWER_CYCLED for the page);
-  during a move, or if the write-back fails, POS_LOST until Set zero.
+- a power cycle is told at the first reading after a connect, only by counts at 0 (and, on a drive whose power-up
+  mode PM is 2/8, the motor on): where the IOC last saw something else, or at 0 with the motor on at rest where the
+  IOC had left it off. Counts anywhere else (e.g. moved by another program) are kept as they are. At rest it is
+  restored at set-up (the saved position written back, the alarm cleared unless a limit switch, POWER_CYCLED for the
+  page); during a move, or if the write-back fails, POS_LOST until Set zero.
 At start the IOC does not move, enable or zero the motor (an enabled motor at rest is disabled).
 
 There are no soft limits: the drive's hardware limit switches stop it (stop_switch_mode, DL).
@@ -627,23 +628,36 @@ class MotorModule(DiagnosticModule):
         self._save_state()
 
     def _check_power_cycle(self, position, drive_count, letters, moving):
-        """First reading after a connect. Two signs, from what the IOC saved (state file, so also across restarts):
-        - the counts: a power cycle starts both again at 0 wherever the probe is; a lost network keeps them. The drive
-          count (IP) exactly 0, the encoder within mismatch_rev of 0, where the IOC last saw something else.
-        - the motor on at rest with no move under way, where the IOC had left it off, on a drive that powers up with
-          the motor on (PM 2 or 8). This one also works at count 0.
-        Uses IE, IP and RS; PM is read at set-up."""
+        """First reading after a connect. A power cycle always starts both counts again at 0 wherever the probe is, so
+        only counts at 0 can be one: the drive count (IP) exactly 0 and the encoder within mismatch_rev of 0. On a drive
+        that powers up with the motor on (PM 2 or 8, read at set-up; P29), the motor must be on too.
+        Then it is a power cycle when the IOC last saw something other than 0 (state file, so also across restarts),
+        or, at 0, when the motor is on at rest where the IOC had left it off.
+        Counts anywhere else mean the drive kept them, also through a move by another program while the IOC was
+        disconnected: never a power cycle, never a restore (J 12-14). Uses IE, IP and RS."""
         c = self.config
         target = self._move_target_cm  # a move under way (or one that ended while the link was down)
-        why = None
-        if drive_count == 0 and abs(position) <= c.mismatch_rev * c.cm_per_turn:
-            expected = target if target is not None else self._rest_cm  # a move to 0 is no power cycle
+        expected = target if target is not None else self._rest_cm
+        motor_on = "D" not in letters
+        at_zero = drive_count == 0 and abs(position) <= c.mismatch_rev * c.cm_per_turn
+        if not at_zero:
+            if not math.isnan(expected) and target is None and abs(drive_count - expected) > c.mismatch_rev * c.cm_per_turn:
+                log.warning("motor %s: the drive count is %s cm, not %s cm as the IOC left it: it moved while the IOC "
+                            "was not connected (another program?); keeping the drive's counts", c.probe,
+                            _cm(drive_count), _cm(expected))
+            return
+        if self._power_up_enabled and not motor_on:
             if not math.isnan(expected) and expected != 0:
-                where = f"a move to {target:.3f} cm" if target is not None else f"{expected:.3f} cm"
-                why = f"the counts are back at 0 after {where}"
-        if (why is None and "D" not in letters and not moving and target is None and self._rest_disabled
-                and self._power_up_enabled):
-            why = "the motor is on at rest where the IOC had left it off, as this drive powers up (PM)"
+                log.warning("motor %s: the counts are at 0 (the IOC left %s cm) but the motor is off, which a power cycle "
+                            "of this drive never leaves: moved to 0 by another program?; keeping the drive's counts",
+                            c.probe, _cm(expected))
+            return
+        why = None
+        if not math.isnan(expected) and expected != 0:  # a move to 0 is no power cycle
+            where = f"a move to {target:.3f} cm" if target is not None else f"{expected:.3f} cm"
+            why = f"the counts are back at 0 after {where}"
+        elif motor_on and not moving and target is None and self._rest_disabled and self._power_up_enabled:
+            why = "the counts are at 0 and the motor is on at rest where the IOC had left it off, as this drive powers up (PM)"
         if not why:
             return
         self._configured = False  # set the drive up again (configure) at rest, as at the first connect
