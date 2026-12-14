@@ -1,0 +1,57 @@
+# The probe page (epics_ioc.motor_web) as a system unit: a CA client of motor-ioc.service, serving 127.0.0.1:8082.
+# The lab opens it through nginx (epics_ioc/deploy/nginx/) at http://<Windows PC address>/diagnostic/probes/.
+# Enabled at boot. Install steps: epics_ioc/README.md, "Run as services".
+[Unit]
+Description=Probe page (epics_ioc.motor_web, CA client of motor-ioc)
+# After= only: the page waits for the IOC itself (pyepics reconnects) and shows "the IOC cannot be reached" meanwhile.
+# No Requires= or BindsTo=, so the page never starts or stops the IOC.
+After=network-online.target motor-ioc.service
+
+[Service]
+Type=simple
+# diag-ioc, the IOC's account.
+User=diag-ioc
+Group=diag-ioc
+WorkingDirectory=/opt/LAPD_DAQ
+Environment=PYTHONPATH=/opt/LAPD_DAQ
+Environment=MPLBACKEND=Agg
+Environment=MPLCONFIGDIR=/var/cache/motor-web
+CacheDirectory=motor-web
+Environment=PYTHONUNBUFFERED=1
+# The passphrase file, /etc/diag-ioc/motor-web.passphrase (root:diag-ioc 0640), is read from /etc; a new one is
+# picked up without a restart (README, "The page").
+# Overrides, e.g. MOTOR_WEB_PORT (nginx's proxy_pass must match) or EPICS_CA_*. Never MOTOR_WEB_HOST: nginx is the
+# one way in.
+EnvironmentFile=-/etc/diag-ioc/motor-web.env
+ExecStart=/opt/LAPD_DAQ/.venv/bin/python -m epics_ioc.motor_web --config /etc/diag-ioc/motor.toml
+# SIGTERM: uvicorn closes the sockets (up to STOP_TIMEOUT_S in motor_web.py), then the CA channels.
+KillSignal=SIGTERM
+TimeoutStopSec=30
+Restart=always
+RestartSec=5
+MemoryMax=1G
+# Read-only system and no home directories; CacheDirectory= stays writable. After a start, check that the page
+# works, not only the journal.
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
+# The IOC's state, which the page never needs: it reads only motor.toml in /etc/diag-ioc.
+InaccessiblePaths=-/var/lib/diag-ioc
+
+[Install]
+WantedBy=multi-user.target

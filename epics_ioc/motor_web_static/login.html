@@ -1,0 +1,52 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Probe drive</title>
+<style>
+  /* The page's high-contrast look (index.html). */
+  :root { --bg: #ffffff; --text: #000000; --line: #000000; --bad: #a40000; --accent: #0033a0; --field: #ffffff; }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg: #000000; --text: #ffffff; --line: #ffffff; --bad: #ff5c5c; --accent: #4d8dff; --field: #000000; }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; font: 17px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; background: var(--bg); color: var(--text); }
+  header { padding: .8rem 1rem; border-bottom: 2px solid var(--line); }
+  header h1 { font-size: 1.15rem; margin: 0; }
+  main { max-width: 26rem; margin: 0 auto; padding: 1rem; }
+  form { border: 2px solid var(--line); border-radius: 10px; padding: 1rem; display: grid; gap: .75rem; }
+  label { font-weight: 700; }
+  input { font: inherit; font-weight: 600; padding: .6rem; border: 2px solid var(--line); border-radius: 8px; background: var(--field); color: var(--text); width: 100%; }
+  input:focus, button:focus-visible { outline: 3px solid var(--accent); outline-offset: 2px; }
+  button { font: inherit; font-weight: 700; padding: .65rem 1rem; border-radius: 8px; border: 2px solid var(--accent); background: var(--accent); color: #fff; cursor: pointer; }
+  .error { color: var(--bad); font-weight: 700; margin: 0; min-height: 1.4em; }
+  .hidden { display: none; }
+</style>
+</head>
+<body>
+<header><h1>Probe drive</h1></header>
+<main>
+  <form method="post" action="login">
+    <!-- For the browser's password manager only: the passphrase is the same for everyone. -->
+    <input class="hidden" type="text" name="user" value="probe drive" autocomplete="username" tabindex="-1" aria-hidden="true">
+    <label for="passphrase">Passphrase</label>
+    <input id="passphrase" name="passphrase" type="password" autocomplete="current-password" required autofocus>
+    <button type="submit">Enter</button>
+    <p class="error" id="error"></p>
+  </form>
+</main>
+<script>
+"use strict";
+const why = {
+  wrong: "Wrong passphrase.",
+  wait: "Too many tries from this address. Wait a minute.",
+  unset: "No passphrase is set on this machine yet.",
+};
+const e = new URLSearchParams(location.search).get("e");
+const closed = sessionStorage.getItem("motor_web.closed");  // why the page sent us here (index.html)
+sessionStorage.removeItem("motor_web.closed");
+document.getElementById("error").textContent = why[e] || (closed ? `${closed[0].toUpperCase()}${closed.slice(1)}.` : "");
+</script>
+</body>
+</html>
