@@ -13,6 +13,7 @@ PVA). It is the same host the interferometer and pressure IOCs use. This folder 
 | `fake_applied_motion.py` | A fake drive on a TCP port, for tests and for trying the IOC without hardware |
 | `deploy/motor.toml.example` | IOC config, with the P29 (WEST45) drive filled in except its address |
 | `deploy/motor.acf` | Access security: what may be written, and from which hosts |
+| `deploy/systemd/`, `deploy/nginx/` | The IOC and the page as services, the page behind nginx (Run as services) |
 
 ## Install
 
@@ -50,6 +51,55 @@ MPLBACKEND=Agg ~/motor-venv/bin/python -m epics_ioc.motor_web --config /etc/diag
 It serves `127.0.0.1:8082` (`MOTOR_WEB_HOST`, `MOTOR_WEB_PORT`); the lab reaches it through nginx, which must pass the
 `Host` header on (the page refuses a WebSocket whose `Origin` is another site). The page's host must be in the IOC's
 access file, as every writer.
+
+## Run as services
+
+On the motor VM the IOC and the page run under systemd, started at boot, and nginx serves the page at
+`http://<Windows PC address>/diagnostic/probes/`, as the interferometer page is served at `/diagnostic/interferometer/`.
+
+| File | Installed as |
+| --- | --- |
+| `deploy/systemd/motor-ioc.service` | `/etc/systemd/system/motor-ioc.service` |
+| `deploy/systemd/motor-web.service` | `/etc/systemd/system/motor-web.service` |
+| `deploy/nginx/diagnostic.nginx.example` | `/etc/nginx/sites-available/diagnostic`, with the VM's NAT address filled in |
+| `deploy/nginx/nginx.site.conf` | `/etc/systemd/system/nginx.service.d/site.conf` |
+
+The filled-in copies (`motor.toml`, `motor.acf`, the nginx site) stay on the VM and are never committed.
+
+As root on the VM:
+
+```
+useradd --system --home-dir /var/lib/diag-ioc --no-create-home --shell /usr/sbin/nologin diag-ioc   # if not there yet
+git clone https://github.com/hjia94/LAPD_DAQ.git /opt/LAPD_DAQ    # root-owned; the services only read it
+python3 -m venv /opt/LAPD_DAQ/.venv
+/opt/LAPD_DAQ/.venv/bin/pip install "<bapsf_epics_core checkout>[ioc,clients]" -c <bapsf_epics_core checkout>/constraints.txt
+/opt/LAPD_DAQ/.venv/bin/pip install -e "/opt/LAPD_DAQ[motor-web]"
+install -d /etc/diag-ioc                         # motor.toml and motor.acf as in Run; state_dir under /var/lib/diag-ioc
+/opt/LAPD_DAQ/.venv/bin/python -m epics_ioc.motor_web --set-passphrase   # asks twice
+chown root:diag-ioc /etc/diag-ioc/motor-web.passphrase && chmod 0640 /etc/diag-ioc/motor-web.passphrase
+cp /opt/LAPD_DAQ/epics_ioc/deploy/systemd/motor-*.service /etc/systemd/system/
+systemctl daemon-reload && systemctl enable --now motor-ioc motor-web
+
+systemctl mask nginx                             # before apt, so Debian's default site never starts on 0.0.0.0:80
+apt install nginx && dpkg -l nginx               # the state must read ii
+rm /etc/nginx/sites-enabled/default
+install -m 0644 <the VM's copy of diagnostic.nginx.example> /etc/nginx/sites-available/diagnostic
+ln -s /etc/nginx/sites-available/diagnostic /etc/nginx/sites-enabled/diagnostic
+install -D -m 0644 /opt/LAPD_DAQ/epics_ioc/deploy/nginx/nginx.site.conf /etc/systemd/system/nginx.service.d/site.conf
+nginx -t
+systemctl unmask nginx && systemctl daemon-reload && systemctl enable --now nginx
+```
+
+- bapsf_epics_core is installed from its checkout without `-e`: the services cannot read home directories.
+- Only one IOC may talk to the drive. Stop an IOC started by hand before `motor-ioc` starts, and copy its `state_dir`
+  files into the new `state_dir` (owned by diag-ioc) so the saved position state carries over.
+- The page listens on 127.0.0.1 only: no `MOTOR_WEB_HOST` anywhere. nginx listens on the VM's NAT address only, never
+  on the drive network.
+- On Windows, a VirtualBox NAT port forward sends the PC's port 80 to the VM's port 80, and a Windows firewall rule
+  lets the viewers in. Any outside port works: nginx passes the browser's `Host`, port included (`$http_host`), and
+  the page compares it with the WebSocket's `Origin`.
+- Logs: `journalctl -u motor-ioc`, `journalctl -u motor-web`.
+- A new passphrase later: run `--set-passphrase` again (it keeps the file's owner and mode). No restart.
 
 ## Motor PVs
 
@@ -194,8 +244,16 @@ If a call still hangs, after 3 x `timeout_s` `CONNECTED` goes to 0 and new comma
 ## The page
 
 - The page talks only to the IOC, over CA. It never opens the drive, so the IOC's checks apply to it as to any client.
-- A page first chooses the probe port and side (P29, WEST45). The browser remembers the choice. This is not a login:
-  anyone who opens the page can move the probe.
+- One shared passphrase guards the page. Without it a browser gets only the passphrase box: no position, no status, no
+  commands. Typed once, it holds for 7 days in that browser (a cookie, not the address), until the passphrase changes,
+  or until the page restarts.
+- The passphrase file (`MOTOR_WEB_PASSPHRASE_FILE`, default `/etc/diag-ioc/motor-web.passphrase`) holds only its scrypt
+  hash and stays on the host. `python -m epics_ioc.motor_web --set-passphrase` (as root) asks for a new one twice and
+  replaces the file; within 2 s every open page goes back to the box. No file, or one the page cannot read: nobody gets
+  in, and the page's log says why.
+- Wrong passphrases: 5 a minute per address, each logged with the address. A login form from another site is refused.
+- Plain http: the passphrase crosses the network readable. Use one that is used nowhere else.
+- A page first chooses the probe port and side (P29, WEST45). The browser remembers the choice.
 - It shows the position, whether it moves and where to, the motor and limit state, the IOC's `ERROR` text with the
   time it was set, and the last command from any page with the address it came from.
 - Go to takes a position in cm. The ± button changes its sign (phone number pads may have no minus key).

@@ -13,6 +13,13 @@ and its PV prefix. Serves 127.0.0.1:8082 (MOTOR_WEB_HOST, MOTOR_WEB_PORT); the l
 - Every page shows what the last command from any page was, and from which address.
 - Limits as on the interferometer and pressure pages: 20 viewers, 3 pages per address. A WebSocket from a page served
   by another site (its Origin) is refused, so a web page elsewhere cannot drive the motor through a lab browser.
+- One shared passphrase guards everything: without it a browser gets only the passphrase box (no position, no status,
+  no WebSocket). The passphrase file (MOTOR_WEB_PASSPHRASE_FILE, default /etc/diag-ioc/motor-web.passphrase) holds only
+  its scrypt hash and stays on the host. `motor_web --set-passphrase` writes it; the page notices within seconds and
+  every browser types the new one. A login lasts 7 days in that browser (a cookie, not the address); a page restart
+  also ends every login.
+
+    python -m epics_ioc.motor_web --set-passphrase   # as root; asks twice
 
 Needs pyepics (bapsf_epics_core's clients extra), fastapi, uvicorn and websockets.
 """
@@ -22,16 +29,20 @@ import collections
 import concurrent.futures
 import contextlib
 import dataclasses
+import getpass
+import hashlib
+import hmac
 import json
 import logging
 import math
 import os
+import secrets
 import socket
 import sys
 import time
 import types
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
 from diag_ioc.host import load_config
 from diag_ioc.outage import LOG_FORMAT
@@ -62,6 +73,19 @@ COMMAND_BURST = 10
 MAX_PENDING_COMMANDS = 8  # per page, STOP excepted (STOP has its own put thread)
 BUSY = json.dumps({"kind": "result", "id": None, "ok": False, "message": "too many commands waiting; wait a moment"})
 LOG_LINES_PER_MIN = 30
+
+# The login: one shared passphrase (README, "The page").
+PASSPHRASE_FILE = "/etc/diag-ioc/motor-web.passphrase"  # MOTOR_WEB_PASSPHRASE_FILE
+PASSPHRASE_MIN_LENGTH = 8
+PASSPHRASE_CHECK_S = 2.0  # how often the page looks for a changed passphrase file
+SCRYPT = {"n": 2 ** 14, "r": 8, "p": 1}  # about 16 MB and 50 ms per check
+SESSION_COOKIE = "motor_web_session"
+SESSION_S = 7 * 24 * 3600  # a login lasts this long in the browser
+MAX_SESSIONS = 200  # the oldest goes first
+LOGIN_RATE_PER_S = 5 / 60  # login attempts per address: 5 a minute
+LOGIN_BURST = 5
+MAX_LOGIN_BODY = 1024  # bytes of the login form
+LOGGED_OUT = 4401  # WebSocket close code: not (or no longer) logged in; the page reloads into the login box
 
 # The PVs each page shows, after the drive's prefix. Text ones are read as text.
 NUMBERS = ("RBV", "DRIVE_RBV", "DMOV", "MOVN", "TARGET", "POS_LOST", "POS_MISMATCH", "ENABLED", "ALARM_CODE", "LIM_CW",
@@ -117,6 +141,126 @@ def _number(value):
     except (TypeError, ValueError):
         return None
     return value if math.isfinite(value) else None
+
+
+#===================================================================================================================================================
+# The login: one passphrase, its hash in a host file; sessions in memory
+
+def hash_passphrase(passphrase, salt=None):
+    """'scrypt$<n>$<r>$<p>$<salt hex>$<hash hex>', the passphrase file's one line."""
+    salt = os.urandom(16) if salt is None else salt
+    digest = hashlib.scrypt(passphrase.encode(), salt=salt, dklen=32, **SCRYPT)
+    return f"scrypt${SCRYPT['n']}${SCRYPT['r']}${SCRYPT['p']}${salt.hex()}${digest.hex()}"
+
+
+def check_passphrase(passphrase, line):
+    """True if passphrase matches the file's line. A malformed line matches nothing."""
+    try:
+        kind, n, r, p, salt, digest = line.split("$")
+        if kind != "scrypt":
+            return False
+        found = hashlib.scrypt(passphrase.encode(), salt=bytes.fromhex(salt), n=int(n), r=int(r), p=int(p), dklen=32)
+        return hmac.compare_digest(found, bytes.fromhex(digest))
+    except (ValueError, TypeError):
+        return False
+
+
+class PassphraseFile:
+    """The passphrase file's line, read again whenever the file changes (a new passphrase replaces the file)."""
+
+    def __init__(self, path):
+        self.path = Path(path)
+        self.line = None
+        self._stamp = False  # never read
+        self.refresh()
+
+    def _stat(self):
+        try:
+            st = os.stat(self.path)
+        except OSError:
+            return None
+        return (st.st_ino, st.st_size, st.st_mtime_ns)
+
+    def refresh(self):
+        """True if the file changed since the last look (after the first)."""
+        stamp = self._stat()
+        if stamp == self._stamp:
+            return False
+        first, self._stamp = self._stamp is False, stamp
+        try:
+            line = self.path.read_text().strip()
+        except OSError as e:
+            line, why = None, f"{type(e).__name__}: {e.strerror or e}"
+        else:
+            why = None if line.startswith("scrypt$") and line.count("$") == 5 else "not a passphrase file"
+            line = None if why else line
+        self.line = line
+        if why:
+            log.error("passphrase file %s: %s; nobody can log in until `motor_web --set-passphrase`", self.path, why)
+        elif not first:
+            log.info("passphrase file %s changed", self.path)
+        return not first
+
+
+class Sessions:
+    """Logged-in browsers: a random token (the cookie) and when it ends."""
+
+    def __init__(self, clock=time.time):
+        self._clock = clock
+        self._ends = {}
+
+    def new(self):
+        now = self._clock()
+        self._ends = {t: end for t, end in self._ends.items() if end > now}
+        while len(self._ends) >= MAX_SESSIONS:
+            del self._ends[min(self._ends, key=self._ends.get)]
+        token = secrets.token_urlsafe(32)
+        self._ends[token] = now + SESSION_S
+        return token
+
+    def valid(self, token):
+        return token is not None and self._ends.get(token, 0) > self._clock()
+
+    def drop(self, token):
+        self._ends.pop(token, None)
+
+    def clear(self):
+        count = len(self._ends)
+        self._ends.clear()
+        return count
+
+
+def set_passphrase(path):
+    """`motor_web --set-passphrase`: ask for a new passphrase twice and save its hash; 0 when saved."""
+    path = Path(path)
+    passphrase = getpass.getpass("New passphrase: ")
+    if len(passphrase) < PASSPHRASE_MIN_LENGTH:
+        print(f"motor_web: the passphrase needs at least {PASSPHRASE_MIN_LENGTH} characters; nothing changed", file=sys.stderr)
+        return 2
+    if getpass.getpass("Same again: ") != passphrase:
+        print("motor_web: the two differ; nothing changed", file=sys.stderr)
+        return 2
+    new = path.with_name(path.name + ".new")
+    try:
+        fd = os.open(new, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o640)
+        with os.fdopen(fd, "w") as f:
+            f.write(hash_passphrase(passphrase) + "\n")
+            f.flush()
+            os.fsync(f.fileno())
+        existed = path.exists()
+        if existed:  # keep the old file's owner and mode (root:diag-ioc 0640)
+            st = path.stat()
+            os.chmod(new, st.st_mode & 0o777)
+            with contextlib.suppress(PermissionError):
+                os.chown(new, st.st_uid, st.st_gid)
+        os.replace(new, path)
+    except OSError as e:
+        print(f"motor_web: {path}: {e}", file=sys.stderr)
+        return 1
+    print(f"Saved in {path}. Open pages log out within {PASSPHRASE_CHECK_S:.0f} s; everyone logs in with the new passphrase.")
+    if not existed:
+        print(f"New file: let the page's account read it, e.g. chown root:diag-ioc {path}")
+    return 0
 
 
 #===================================================================================================================================================
@@ -377,35 +521,84 @@ def same_origin(headers):
     return urlsplit(origin).netloc.lower() == (headers.get("host") or "").lower()
 
 
-def create_app(drives, channels=Channels, clock=time.time):
-    """`channels(drives, loop, hub)` makes the CA side; tests may pass another."""
-    from fastapi import FastAPI, WebSocket, WebSocketDisconnect
-    from fastapi.responses import FileResponse, Response
-    from fastapi.staticfiles import StaticFiles
+def create_app(drives, channels=Channels, clock=time.time, passphrase_file=None):
+    """`channels(drives, loop, hub)` makes the CA side; tests may pass another. passphrase_file: MOTOR_WEB_PASSPHRASE_FILE or
+    PASSPHRASE_FILE by default."""
+    from fastapi import FastAPI, Request, WebSocket, WebSocketDisconnect
+    from fastapi.responses import FileResponse, RedirectResponse, Response
 
     info = json.dumps(page_info(drives), allow_nan=False)
     limiter = RateLimiter(COMMAND_RATE_PER_S, COMMAND_BURST)
-    state = types.SimpleNamespace(hub=None, channels=None)
+    login_limiter = RateLimiter(LOGIN_RATE_PER_S, LOGIN_BURST)
+    passphrase = PassphraseFile(passphrase_file or os.environ.get("MOTOR_WEB_PASSPHRASE_FILE") or PASSPHRASE_FILE)
+    sessions = Sessions(clock)
+    sockets = {}  # open WebSocket -> its session token, to close them all when the passphrase changes
+    state = types.SimpleNamespace(hub=None, channels=None, sessions=sessions, passphrase=passphrase)
+
+    async def watch_passphrase():
+        """A new passphrase logs every browser out: sessions dropped, WebSockets closed (the page then shows the login)."""
+        while True:
+            await asyncio.sleep(PASSPHRASE_CHECK_S)
+            if passphrase.refresh():
+                log.info("passphrase changed: %d logins ended, %d pages closed", sessions.clear(), len(sockets))
+                for websocket in list(sockets):
+                    with contextlib.suppress(Exception):
+                        await asyncio.wait_for(websocket.close(LOGGED_OUT, "the passphrase changed"), SEND_TIMEOUT_S)
 
     @contextlib.asynccontextmanager
     async def lifespan(app):
         state.hub = Hub(drives, clock)
         state.channels = channels(drives, asyncio.get_running_loop(), state.hub)
+        watcher = asyncio.create_task(watch_passphrase())
         try:
             yield
         finally:
+            watcher.cancel()
             state.channels.close()
 
-    app = FastAPI(lifespan=lifespan, openapi_url=None)
+    def logged_in(connection):
+        return sessions.valid(connection.cookies.get(SESSION_COOKIE))
+
+    app = FastAPI(lifespan=lifespan, openapi_url=None, docs_url=None, redoc_url=None)
     app.state.motor = state
-    app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
+    no_store = {"Cache-Control": "no-store"}  # one URL, two pages: the login box or the page
 
     @app.get("/")
-    async def page():
-        return FileResponse(STATIC_DIR / "index.html")
+    async def page(request: Request):
+        return FileResponse(STATIC_DIR / ("index.html" if logged_in(request) else "login.html"), headers=no_store)
+
+    @app.post("/login")
+    async def login(request: Request):
+        """The login box's form. Every answer is a redirect to the page (relative, so it works under nginx's prefix);
+        ?e= tells the login box what went wrong."""
+        address = _address(request)
+        if not same_origin(request.headers):
+            _refused_log.warning("login from %s refused: Origin %s", address, request.headers.get("origin"))
+            return Response(status_code=403)
+        if not login_limiter.allow(address):
+            _refused_log.warning("login from %s refused: too many tries", address)
+            return RedirectResponse("./?e=wait", 303)
+        body = b""
+        async for chunk in request.stream():
+            body += chunk
+            if len(body) > MAX_LOGIN_BODY:
+                return Response(status_code=413)
+        typed = parse_qs(body.decode("utf-8", "replace")).get("passphrase", [""])[0]
+        line = passphrase.line
+        ok = line is not None and await asyncio.get_running_loop().run_in_executor(None, check_passphrase, typed, line)
+        if not ok:
+            _refused_log.warning("login from %s refused: %s", address, "wrong passphrase" if line else "no passphrase set")
+            return RedirectResponse("./?e=" + ("wrong" if line else "unset"), 303)
+        log.info("login from %s", address)
+        response = RedirectResponse("./", 303)
+        # No Path: the browser keeps the cookie to this page's own path (/diagnostic/probes/ behind nginx).
+        response.set_cookie(SESSION_COOKIE, sessions.new(), max_age=SESSION_S, path=None, httponly=True, samesite="strict")
+        return response
 
     @app.get("/api/info")
-    async def api_info():
+    async def api_info(request: Request):
+        if not logged_in(request):
+            return Response(status_code=401, headers=no_store)
         return Response(info, media_type="application/json")
 
     @app.websocket("/ws")
@@ -415,12 +608,21 @@ def create_app(drives, channels=Channels, clock=time.time):
             _refused_log.warning("/ws from %s refused: Origin %s", address, websocket.headers.get("origin"))
             await websocket.close(POLICY_VIOLATION, "opened from another site")
             return
+        token = websocket.cookies.get(SESSION_COOKIE)
+        if not sessions.valid(token):
+            # Accepted, then closed with LOGGED_OUT: a socket refused before accept reaches the page only as 1006.
+            _refused_log.info("/ws from %s refused: not logged in", address)
+            with contextlib.suppress(WebSocketDisconnect, TimeoutError, RuntimeError):
+                await asyncio.wait_for(websocket.accept(), SEND_TIMEOUT_S)
+                await asyncio.wait_for(websocket.close(LOGGED_OUT, "log in first"), SEND_TIMEOUT_S)
+            return
         with hub.admitted(address) as refusal, contextlib.suppress(WebSocketDisconnect, TimeoutError):
             await asyncio.wait_for(websocket.accept(), SEND_TIMEOUT_S)
             if refusal is not None:
                 _refused_log.info("/ws from %s refused: %s", address, refusal)
                 await asyncio.wait_for(websocket.close(TRY_AGAIN_LATER, refusal), SEND_TIMEOUT_S)
                 return
+            sockets[websocket] = token
             send_lock = asyncio.Lock()
             sender = asyncio.create_task(_send_status(websocket, hub, send_lock))
             commands = set()  # each command runs on its own, so a STOP never waits for this page's earlier write
@@ -433,7 +635,13 @@ def create_app(drives, channels=Channels, clock=time.time):
             try:
                 while True:
                     message = await websocket.receive_text()
-                    if len(commands) >= MAX_PENDING_COMMANDS and not _is_stop(message):
+                    stop = _is_stop(message)
+                    # STOP always goes: this socket was logged in when it opened. Anything else needs a login that
+                    # has not run out since.
+                    if not stop and not sessions.valid(token):
+                        await asyncio.wait_for(websocket.close(LOGGED_OUT, "the login ran out"), SEND_TIMEOUT_S)
+                        break
+                    if len(commands) >= MAX_PENDING_COMMANDS and not stop:
                         async with send_lock:
                             await asyncio.wait_for(websocket.send_text(BUSY), SEND_TIMEOUT_S)
                         continue
@@ -441,6 +649,7 @@ def create_app(drives, channels=Channels, clock=time.time):
                     commands.add(task)
                     task.add_done_callback(commands.discard)
             finally:
+                sockets.pop(websocket, None)
                 sender.cancel()
                 for task in commands:
                     task.cancel()
@@ -460,8 +669,15 @@ async def _send_status(websocket, hub, lock):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(prog="motor_web", description="browser page of the motor IOC(s)")
-    parser.add_argument("--config", required=True, action="append", help="a motor IOC's config file (TOML); repeat for more drives")
+    parser.add_argument("--config", action="append", help="a motor IOC's config file (TOML); repeat for more drives")
+    parser.add_argument("--set-passphrase", action="store_true",
+                        help="ask for a new passphrase and save its hash in the passphrase file, then exit")
     args = parser.parse_args(argv)
+    passphrase_file = os.environ.get("MOTOR_WEB_PASSPHRASE_FILE") or PASSPHRASE_FILE
+    if args.set_passphrase:
+        return set_passphrase(passphrase_file)
+    if not args.config:
+        parser.error("--config is required")
     logging.basicConfig(level=logging.INFO, format=LOG_FORMAT, stream=sys.stdout)
     try:
         drives = load_drives(args.config)

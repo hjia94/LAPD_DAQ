@@ -37,7 +37,7 @@ back-compat.
 | [`test_daq_check_helpers.py`](#test_daq_check_helperspy) | 5 | any PC | no |
 | [`test_motor_control_keep_open.py`](#test_motor_control_keep_openpy) | 6 | any PC | no (fake drive) |
 | [`test_motor_ioc.py`](#test_motor_iocpy) | 24 | any PC | no (fake drive; needs bapsf_epics_core) |
-| [`test_motor_web.py`](#test_motor_webpy) | 15 | any PC | no (fake drive; needs bapsf_epics_core, fastapi) |
+| [`test_motor_web.py`](#test_motor_webpy) | 20 | any PC | no (fake drive; needs bapsf_epics_core, fastapi) |
 | [`test_motor_recovery.py`](#test_motor_recoverypy) | 39 | any PC | no |
 | [`test_scope_hw.py`](#test_scope_hwpy) | 2 | hardware PC | **yes** (scope) |
 | [`test_motion_hw.py`](#test_motion_hwpy) | 2 | hardware PC | **yes** (motors) |
@@ -191,7 +191,9 @@ use the page's WebSocket as a browser would.
 skipped without them. Covers: a move from the page, a second page asked before changing the
 destination of a moving probe, STOP from another page, Set zero and the speed (refused while moving),
 the rate limit never holding back STOP, the IOC unreachable, viewer limits, and a WebSocket
-from another site refused.
+from another site refused. The passphrase tests need only fastapi and httpx: without it only the
+passphrase box is served, a login holds for that browser only, a new passphrase closes open pages,
+guesses are slowed, and no passphrase file lets nobody in.
 
 ### `test_motor_recovery.py`
 

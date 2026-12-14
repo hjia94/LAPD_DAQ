@@ -1,0 +1,38 @@
+# The motor IOC (diag_ioc running epics_ioc.motor_ioc) as a system unit: /etc/diag-ioc/motor.toml, one drive.
+# Enabled at boot. Install steps: epics_ioc/README.md, "Run as services".
+[Unit]
+Description=Motor IOC (diag_ioc, epics_ioc.motor_ioc, /etc/diag-ioc/motor.toml)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+# diag-ioc, a system account with no login, as on the interferometer host; shared with the page. Never root.
+User=diag-ioc
+Group=diag-ioc
+WorkingDirectory=/opt/LAPD_DAQ
+Environment=PYTHONPATH=/opt/LAPD_DAQ
+# motion (Motor_Control) loads matplotlib: no display, and its cache here, since diag-ioc has no home.
+Environment=MPLBACKEND=Agg
+Environment=MPLCONFIGDIR=/var/cache/motor-ioc
+CacheDirectory=motor-ioc
+Environment=PYTHONUNBUFFERED=1
+# EPICS_* settings if this host needs any, e.g. EPICS_CAS_INTF_ADDR_LIST.
+EnvironmentFile=-/etc/diag-ioc/motor.env
+ExecStart=/opt/LAPD_DAQ/.venv/bin/python -m diag_ioc --config /etc/diag-ioc/motor.toml
+# /var/lib/diag-ioc, kept across stops: the config's db_dir and state_dir (POS_LOST, zero, speed, the rest count).
+StateDirectory=diag-ioc
+# SIGTERM: a move under way is stopped, then the IOC exits. At start it never enables, moves or zeroes the motor, so a
+# restart is safe; it reconnects to the drive and reads where it is.
+KillSignal=SIGTERM
+TimeoutStopSec=15
+Restart=always
+RestartSec=5
+# Light sandboxing: read-only system and no home directories; StateDirectory= and CacheDirectory= stay writable.
+NoNewPrivileges=yes
+ProtectSystem=full
+ProtectHome=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target

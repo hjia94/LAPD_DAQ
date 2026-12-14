@@ -8,16 +8,30 @@ the page's WebSocket, the way a browser would. Skipped without diag_ioc, softioc
 """
 import asyncio
 import json
+import os
+import tempfile
 import time
 import unittest
+from pathlib import Path
 
 from tests import test_motor_ioc as ioc_tests
 from tests.test_motor_ioc import DEPLOY, P, have
 
 from epics_ioc import motor_web
 
+PASSPHRASE = "probe drive test"
+
+
 def drives():
     return {"P29:WEST45": motor_web.Drive("P29:WEST45", "P29", "WEST45", P)}
+
+
+def passphrase_file(test, passphrase=PASSPHRASE):
+    """A passphrase file in a temporary directory, removed after the test."""
+    folder = test.enterContext(tempfile.TemporaryDirectory())
+    path = Path(folder) / "motor-web.passphrase"
+    path.write_text(motor_web.hash_passphrase(passphrase) + "\n")
+    return path
 
 
 class FakeChannels:
@@ -27,6 +41,9 @@ class FakeChannels:
     async def put(self, key, suffix, value):
         self.puts.append((key, suffix, value))
         return self.ok
+
+    def close(self):
+        pass
 
 
 def command(hub, channels, limiter, **fields):
@@ -114,6 +131,80 @@ class ConfigTests(unittest.TestCase):
         self.assertFalse(motor_web.same_origin({"host": "lab", "origin": "https://elsewhere.example"}))
 
 
+@unittest.skipUnless(have("fastapi", "httpx"), "needs fastapi and httpx")
+class LoginTests(unittest.TestCase):
+    """The passphrase gate, without EPICS."""
+
+    def setUp(self):
+        from starlette.testclient import TestClient
+
+        self.path = passphrase_file(self)
+        app = motor_web.create_app(drives(), channels=lambda d, loop, hub: FakeChannels(), passphrase_file=self.path)
+        self.client = self.enterContext(TestClient(app))
+
+    def login(self, passphrase=PASSPHRASE):
+        return self.client.post("/login", data={"passphrase": passphrase}, follow_redirects=False)
+
+    def closed_with(self, code):
+        from starlette.websockets import WebSocketDisconnect
+
+        with self.assertRaises(WebSocketDisconnect) as closed:
+            with self.client.websocket_connect("/ws") as ws:
+                ws.receive_json()
+        self.assertEqual(closed.exception.code, code)
+
+    def test_without_the_passphrase_only_the_box_is_served(self):
+        self.assertIn('name="passphrase"', self.client.get("/").text)
+        self.assertEqual(self.client.get("/api/info").status_code, 401)
+        self.closed_with(motor_web.LOGGED_OUT)
+        reply = self.login("wrong one")
+        self.assertEqual((reply.status_code, reply.headers["location"]), (303, "./?e=wrong"))
+        self.assertEqual(self.client.get("/api/info").status_code, 401)
+
+    def test_the_passphrase_opens_the_page_for_this_browser_only(self):
+        reply = self.login()
+        self.assertEqual((reply.status_code, reply.headers["location"]), (303, "./"))
+        cookie = reply.headers["set-cookie"]
+        for part in ("HttpOnly", "Max-Age=604800", "SameSite=strict"):
+            self.assertIn(part, cookie)
+        self.assertNotIn("Path=", cookie)
+        self.assertIn("STOP", self.client.get("/").text)
+        self.assertEqual(self.client.get("/api/info").status_code, 200)
+        with self.client.websocket_connect("/ws") as ws:
+            self.assertEqual(ws.receive_json()["kind"], "status")
+        self.client.cookies.clear()
+        self.assertEqual(self.client.get("/api/info").status_code, 401)
+
+    def test_a_new_passphrase_ends_every_login(self):
+        from starlette.websockets import WebSocketDisconnect
+
+        self.login()
+        with self.client.websocket_connect("/ws") as ws:
+            ws.receive_json()
+            new = self.path.with_name("new")
+            new.write_text(motor_web.hash_passphrase("another passphrase") + "\n")
+            os.replace(new, self.path)
+            with self.assertRaises(WebSocketDisconnect) as closed:
+                while True:
+                    ws.receive_json()
+        self.assertEqual((closed.exception.code, closed.exception.reason), (motor_web.LOGGED_OUT, "the passphrase changed"))
+        self.assertEqual(self.client.get("/api/info").status_code, 401)
+        self.assertEqual(self.login().headers["location"], "./?e=wrong")
+        self.assertEqual(self.login("another passphrase").headers["location"], "./")
+
+    def test_guessing_is_slowed_and_other_sites_cannot_log_in(self):
+        replies = [self.login("guess").headers["location"] for _ in range(motor_web.LOGIN_BURST + 1)]
+        self.assertEqual(replies[-1], "./?e=wait")
+        foreign = self.client.post("/login", data={"passphrase": PASSPHRASE}, headers={"origin": "http://elsewhere.example"},
+                                   follow_redirects=False)
+        self.assertEqual(foreign.status_code, 403)
+
+    def test_no_passphrase_file_lets_nobody_in(self):
+        self.path.unlink()
+        self.client.app.state.motor.passphrase.refresh()
+        self.assertEqual(self.login().headers["location"], "./?e=unset")
+
+
 @unittest.skipUnless(have("softioc", "epics", "fastapi", "httpx"), "needs softioc, pyepics, fastapi and httpx")
 class PageTests(ioc_tests.IocTests):
     """The fake drive, the IOC, and the page server; a 'browser' is a WebSocket of Starlette's TestClient."""
@@ -122,7 +213,9 @@ class PageTests(ioc_tests.IocTests):
         super().setUp()
         from starlette.testclient import TestClient
 
-        self.client = self.enterContext(TestClient(motor_web.create_app(drives())))
+        app = motor_web.create_app(drives(), passphrase_file=passphrase_file(self))
+        self.client = self.enterContext(TestClient(app))
+        self.client.post("/login", data={"passphrase": PASSPHRASE})
 
     def socket(self, headers=None):
         ws = self.enterContext(self.client.websocket_connect("/ws", headers=dict(headers or {})))
