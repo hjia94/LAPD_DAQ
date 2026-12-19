@@ -360,6 +360,26 @@ max_speed_rev_s = 15
         self.wait_value("DMOV", 1)
         self.assertEqual(self.drive.velocity, 2.5)
 
+    def test_a_move_by_another_program_while_disconnected_is_not_a_power_cycle(self):
+        """J 12-14: the old Motor_Control_1D run against the drive moved it and the IOC reconnected. Only counts at 0
+        with the motor on (PM 2) can be a power cycle; anything else keeps the drive's counts, never restores."""
+        self.drive.place(5.0)
+        self.saved("rest_count_cm", 5.0, tol=1e-3)
+        self.saved("power_up_enabled", True)
+        for where, motor_on in ((3.0, True), (0.0, False)):  # left on somewhere else; moved to 0 and switched off
+            with self.subTest(where=where, motor_on=motor_on):
+                self.drive.offline()
+                self.wait_value("CONNECTED", 0)
+                self.drive.place(where)
+                self.drive.enabled = motor_on
+                self.drive.online()
+                self.wait_value("CONNECTED", 1, timeout=20)
+                self.wait_value("RBV", where, tol=1e-3)
+                self.wait_value("ENABLED", 0, timeout=10)  # switched off at rest as always
+                self.saved("rest_count_cm", where, tol=1e-3)  # the drive's counts kept and taken as the new rest
+                self.assertEqual((self.get("POWER_CYCLED"), self.get("POS_LOST")), (0, 0))
+                self.assertEqual([c for c in self.sent("EP", "SP") if len(c) > 2], [])  # no position written back
+
     def test_a_power_cycle_at_count_0_is_told_by_the_motor_on_and_a_pressed_limit_stays(self):
         self.saved("rest_disabled", True)
         self.saved("power_up_enabled", True)

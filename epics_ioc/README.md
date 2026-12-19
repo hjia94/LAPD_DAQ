@@ -188,12 +188,19 @@ stays until the move ends (cleared if it arrived) or the next move; a STOP that 
 - A power-cycled drive forgets its position: both counts start again at 0 wherever the probe is; a drive that lost only
   its network keeps them. The IOC saves the drive count it last saw at rest (and the destination of a move under way)
   in `state_dir`, and whether it had left the motor off. The first reading after every connect, also after an IOC
-  restart, looks for two signs:
-  - the counts: the drive count (IP) exactly 0 and the encoder within `mismatch_rev` of 0 where something else was
-    saved;
-  - the motor on at rest with no move under way where the IOC had left it off, on a drive that powers up with the
-    motor on. The IOC reads the drive's power-up mode (PM, Host Command Reference p202, read only) at every set-up:
-    2 or 8 power up with the motor on (P29 does). This sign also works at count 0 (parked at 0, just after Set zero).
+  restart, checks for one. A power cycle always puts both counts at 0, so only counts at 0 can be one: the drive
+  count (IP) exactly 0 and the encoder within `mismatch_rev` of 0. On a drive that powers up with the motor on, the
+  motor must be on too: the IOC reads the drive's power-up mode (PM, Host Command Reference p202, read only) at every
+  set-up, and 2 or 8 power up with the motor on (P29 does). With that, it is a power cycle when
+  - the IOC had saved something other than 0, or
+  - at 0 (parked at 0, just after Set zero), the motor is on at rest with no move under way where the IOC had left it
+    off.
+- Counts anywhere else, or at 0 with the motor off on such a drive, mean the drive kept its counts: never a power
+  cycle and never a restore, the drive's counts are taken as they are (J 12-14). This covers a move made by another
+  program (e.g. the old `Motor_Control_1D`) while the IOC was disconnected: running one while the IOC holds the drive
+  makes the drive send replies to the wrong client, so the IOC drops and reconnects. Counts that changed while the IOC
+  was away get a warning line in the IOC log. Left open: such a move that ends exactly at 0 with the motor left on
+  still looks like a power cycle.
 - A power cycle found when the drive had been at rest (J 12-10) is undone at set-up, so moves work again at once:
   - after the resolution check (ER = EG, `configure()`), the encoder and drive count saved at rest are written back
     (EP, then SP, each read back), as Set zero writes 0;
